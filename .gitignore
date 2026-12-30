@@ -6,6 +6,10 @@
 *.exp
 *.o
 *.obj
+*.msi
+*.wixobj
+*.wixpdb
+*.deb
 /bloodmux
 /.tools/
 /dist/

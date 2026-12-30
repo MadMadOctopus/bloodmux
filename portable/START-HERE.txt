@@ -1,4 +1,4 @@
-BLOODMUX 0.5.3  |  Windows x64
+BLOODMUX 0.6.0  |  Windows x64
 
 Extract the entire Bloodmux folder to a writable location and keep it together.
 Use Windows 10 version 1809 or newer, or Windows 11, with Windows PowerShell

@@ -1,6 +1,6 @@
 Package {
     name: "bloodmux"
-    version: "0.5.3"
+    version: "0.6.0"
     entry: "bloodmux.main"
     windows: Windows { icon: "bloodmux.ico", product: "Bloodmux", description: "Bloodmux" }
     ffi: Ffi {

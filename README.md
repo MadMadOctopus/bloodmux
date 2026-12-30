@@ -4,7 +4,7 @@ Bloodmux is a native terminal multiplexer for **Windows and Linux**, written in 
 
 ![Bloodmux with Editor and Tests workspaces, a tabbed build log and a Markdown preview side by side](docs/workspace.png)
 
-[Build from source](docs/build.md) · [User guide](docs/commands.md) · [Keyboard shortcuts](docs/commands.md#window-controls) · [Linux guide](linux/README.md)
+[Download v0.6.0](https://github.com/MadMadOctopus/bloodmux/releases/tag/v0.6.0) · [Install](docs/install.md) · [Build from source](docs/build.md) · [User guide](docs/commands.md) · [Keyboard shortcuts](docs/commands.md#window-controls) · [Linux guide](linux/README.md)
 
 ## Work in panes
 
@@ -13,14 +13,23 @@ Bloodmux is a native terminal multiplexer for **Windows and Linux**, written in 
 - **Inspect output.** Search scrollback, copy a selection, open a file at a line number or switch between plain text and rendered Markdown. Keep a scratchpad shell one shortcut away.
 - **Automate work.** Send keystrokes to a named target, mirror live output, run background jobs, wait for exit codes and read logs after a pane closes. Scripts can query JSON, subscribe to events and report agent status.
 
+## Install Bloodmux
+
+| Platform | Download | Script |
+| --- | --- | --- |
+| Windows x64 | [Installer (MSI)](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.0/Bloodmux-0.6.0-windows-x64.msi) · [Portable ZIP with MuxBench](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.0/Bloodmux-0.6.0-windows-x64-portable.zip) | [PowerShell](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.0/install.ps1) |
+| Ubuntu 24.04 amd64 | [Debian package](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.0/bloodmux_0.6.0_amd64.deb) · [Linux archive](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.0/Bloodmux-Linux-x86_64.tar.gz) | [Bash](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.0/install.sh) |
+
+The [installation guide](docs/install.md) covers checksums, script options, updates and removal. The Windows files are unsigned. You can run all the packages without installing the Blood compiler.
+
 ## Choose a shell
 
 | Platform | Shells | Desktop |
 | --- | --- | --- |
-| Windows x64 · 0.5.3 | Windows PowerShell, PowerShell 7, Command Prompt and WSL | ConPTY, Direct2D and DirectWrite with a GDI fallback |
+| Windows x64 · 0.6.0 | Windows PowerShell, PowerShell 7, Command Prompt and WSL | ConPTY, Direct2D and DirectWrite with a GDI fallback |
 | Linux x86-64 · 0.6.0 | Bash, sh, Zsh and Fish | Linux PTYs, SDL2, Cairo and Pango on X11 or Wayland |
 
-[Build for Windows](docs/build.md#windows-x64) or [build for Linux](docs/build.md#linux-x86-64). Run `bloodmux.exe` on Windows or `./bloodmux` on Linux to open the default session. Blood is only needed for building. On Windows, keep the `wsl` folder beside the executable so WSL panes can call the Windows host.
+Run `bloodmux` in a new terminal after installation. For a portable copy, run `bloodmux.exe` on Windows or `./bloodmux` on Linux. Keep the `wsl` folder beside the Windows executable so WSL panes can call the Windows host.
 
 | Action | Shortcut |
 | --- | --- |

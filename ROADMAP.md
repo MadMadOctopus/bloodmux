@@ -1,16 +1,16 @@
 # Bloodmux roadmap
 
-See the [user guide](docs/commands.md) for the features available today. The next priorities are installation and automation.
+See the [user guide](docs/commands.md) for the features available today. The [v0.6.0 installers](docs/install.md) cover per-user Windows installation, APT installation from a local package, and shell scripts.
 
 ## Standard Windows and Linux installation
 
 Make Bloodmux available on PATH from a fresh shell without installing the Blood toolchain or editing shell profiles.
 
-The proposed distribution channels are a signed Windows MSI with WinGet and native Linux packages for APT (`.deb`) and DNF (`.rpm`). Keep the portable Windows ZIP available.
-
-- [ ] **Windows** — Install the executable, WSL launcher and Start menu shortcut. Make `bloodmux` available on PATH in fresh PowerShell and Command Prompt sessions. Publish and test the WinGet manifest.
-- [ ] **Linux** — Install the executable on the standard command path, plus a desktop entry, icon and manual page. Provide signed package repositories and document how users enable them and receive updates.
-- [ ] **Coexistence** — Leave an existing `tmux` command untouched. Keep the alias opt-in. Document how to target the Windows host from WSL when native Linux Bloodmux is also installed.
+- [x] **Windows downloads** — Per-user x64 MSI, Start menu shortcut, PATH, WSL launcher, PowerShell installer and portable ZIP.
+- [x] **Linux downloads** — Ubuntu 24.04 amd64 Debian package, desktop entry, icon, manual page, Bash installer and Linux archive.
+- [x] **Coexistence** — Leave an existing `tmux` command untouched. Keep the alias opt-in. Document how to target the Windows host from WSL when native Linux Bloodmux is also installed.
+- [ ] **Windows distribution** — Sign packages and publish a tested WinGet manifest.
+- [ ] **Linux distribution** — Provide signed APT and DNF repositories and build RPM packages.
 - [ ] **Release checks** — On clean machines, install through each supported package manager, run `bloodmux --version` outside the installation directory, launch the app and control a session from another shell. Upgrade while preserving settings and saved layouts. Uninstall and verify that shortcuts and command entries are removed without deleting user data.
 
 ## A skill for coding agents

@@ -86,3 +86,7 @@ The Linux build stages the shared sources with the Linux backend under the user 
 `linux/verify.sh` starts a temporary host and issues commands from other processes. It checks a live output pipe, reattachment to the same shell, splits, tabs, jobs, directory inheritance and layout recovery. To run the shared scenarios against Windows from WSL, use `bash linux/verify.sh ./bloodmux.exe`.
 
 For a local Linux archive with notices and a checksum, run `bash linux/build.sh package`. Before publishing binaries, see the [distribution notes](licensing.md#binary-distribution).
+
+## Release packages
+
+See [packaging](../packaging/README.md) for the per-user MSI, portable Windows ZIP, Debian package, shell installers and combined source archive.

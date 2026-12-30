@@ -1,0 +1,60 @@
+.TH BLOODMUX 1 "Bloodmux" "0.6.0" "User Commands"
+.SH NAME
+bloodmux \- control terminal panes, tabs and workspaces in a Linux desktop window
+.SH SYNOPSIS
+.B bloodmux
+.RI [ command " [" options "] [" arguments "]]"
+.SH DESCRIPTION
+With no arguments, show the current session or open a new one.
+The default session name is
+.BR main .
+Use
+.B bloodmux --help
+to see the supported tmux-style commands.
+Each Linux session uses local pseudoterminals and a per-user Unix socket.
+A graphical session requires X11 or Wayland.
+.SH TARGETS
+Use
+.I session:workspace.pane
+or a stable pane ID such as
+.BR %0 .
+Indices start at zero.
+A workspace is a window in the CLI.
+.SH EXAMPLES
+.nf
+bloodmux new-session -d -s lab -n Build bash
+bloodmux split-window -hd -t lab:Build.0 empty
+bloodmux pipe-pane -t lab:Build.0 'bloodmux display-message -I -t lab:Build.1'
+bloodmux attach-session -t lab
+.fi
+.PP
+The second pane displays new output from the first pane.
+Omit the command from pipe-pane to stop mirroring.
+Use detach-client to hide the window and keep its processes alive.
+Closing the session ends its processes.
+.SH KEYS
+Alt+P opens the menu. Alt+Enter splits the current pane.
+Ctrl+Shift+T creates a tab. Ctrl+Shift+N creates a workspace.
+Ctrl+Shift+F searches the focused pane.
+.SH ENVIRONMENT
+.TP
+.B BLOODMUX_SESSION
+Default session for the client.
+.TP
+.B BLOODMUX_PANE
+Stable ID of the current pane.
+.TP
+.B BLOODMUX_CONFIG
+Path to an optional configuration file.
+.TP
+.B BLOODMUX_AUTOSAVE
+Set to 0 to disable automatic layout saves.
+.SH FILES
+Layouts and templates are stored under
+.B $XDG_STATE_HOME/bloodmux
+or
+.BR ~/.local/state/bloodmux .
+Recovery opens fresh shells without replaying commands.
+.SH SEE ALSO
+.BR bash (1),
+.BR sh (1)

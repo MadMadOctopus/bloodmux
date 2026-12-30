@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Bloodmux" Language="1033" Version="$(var.Version)"
+           Manufacturer="MadMadOctopus" UpgradeCode="5D8DB800-5EFA-4D8D-8A74-F7879E8EC890">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"
+             InstallPrivileges="limited" Platform="x64" Description="Bloodmux terminal multiplexer" />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Bloodmux is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="AppIcon.ico" SourceFile="$(var.App)\bloodmux.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/MadMadOctopus/bloodmux" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.License)" />
+    <UIRef Id="WixUI_Minimal" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="PersonalFolder" />
+      <Directory Id="ProgramMenuFolder" />
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="Programs" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="Bloodmux">
+            <Component Id="Application" Guid="F254AB27-D266-4E6A-8D5A-3398A58D99E8" Win64="yes">
+              <RegistryValue Root="HKCU" Key="Software\Bloodmux\Install" Name="Version"
+                             Value="$(var.Version)" Type="string" KeyPath="yes" />
+              <File Id="Exe" Source="$(var.App)\bloodmux.exe" />
+              <File Id="LicenseFile" Source="$(var.App)\LICENSE" />
+              <File Id="Sample" Source="$(var.App)\bloodmux.conf.example" />
+              <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Bloodmux"
+                        Target="[#Exe]" WorkingDirectory="PersonalFolder" Icon="AppIcon.ico"
+                        Description="Open a Bloodmux terminal session" />
+              <Environment Id="AddToPath" Name="PATH" Action="set" Part="last"
+                           Permanent="no" System="no" Value="[INSTALLDIR]" />
+              <RemoveFolder Id="RemoveInstall" On="uninstall" />
+              <!-- MSI only removes directories that are empty. -->
+              <RemoveFolder Id="RemoveEmptyPrograms" Directory="Programs" On="uninstall" />
+            </Component>
+            <Directory Id="Guides" Name="docs">
+              <Component Id="Documentation" Guid="4149F662-419E-41B5-9109-5C512A4682E8" Win64="yes">
+                <RegistryValue Root="HKCU" Key="Software\Bloodmux\Install" Name="Docs"
+                               Value="$(var.Version)" Type="string" KeyPath="yes" />
+                <File Id="Commands" Source="$(var.App)\docs\commands.md" />
+                <File Id="Licensing" Source="$(var.App)\docs\licensing.md" />
+                <RemoveFolder Id="RemoveDocs" On="uninstall" />
+              </Component>
+            </Directory>
+            <Directory Id="WSL" Name="wsl">
+              <Component Id="Launcher" Guid="B143306D-DA16-49CD-8F9C-71C275DDCE10" Win64="yes">
+                <RegistryValue Root="HKCU" Key="Software\Bloodmux\Install" Name="Launcher"
+                               Value="$(var.Version)" Type="string" KeyPath="yes" />
+                <File Id="WSLLauncher" Source="$(var.App)\wsl\bloodmux" />
+                <RemoveFolder Id="RemoveWSL" On="uninstall" />
+              </Component>
+            </Directory>
+            <Directory Id="Notices" Name="notices">
+              <Component Id="Credits" Guid="7023FC10-E551-4FED-9417-FC89F3C40DFE" Win64="yes">
+                <RegistryValue Root="HKCU" Key="Software\Bloodmux\Install" Name="Notices"
+                               Value="$(var.Version)" Type="string" KeyPath="yes" />
+                <File Id="BloodLicense" Source="$(var.App)\notices\LICENSE" />
+                <File Id="Unicode" Source="$(var.App)\notices\UNICODE-LICENSE.txt" />
+                <File Id="ThirdParty" Source="$(var.App)\notices\THIRD-PARTY-NOTICES.md" />
+                <RemoveFolder Id="RemoveNotices" On="uninstall" />
+              </Component>
+            </Directory>
+          </Directory>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Title="Bloodmux" Level="1">
+      <ComponentRef Id="Application" />
+      <ComponentRef Id="Documentation" />
+      <ComponentRef Id="Launcher" />
+      <ComponentRef Id="Credits" />
+    </Feature>
+  </Product>
+</Wix>

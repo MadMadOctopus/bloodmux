@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Bloodmux
+GenericName=Terminal Multiplexer
+Comment=Work in named workspaces with split and floating terminals
+Exec=bloodmux
+TryExec=bloodmux
+Icon=bloodmux
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;pane;workspace;tmux;
+StartupWMClass=bloodmux
