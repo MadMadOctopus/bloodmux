@@ -4,7 +4,19 @@ Bloodmux is a native terminal multiplexer for **Windows and Linux**, written in 
 
 ![Bloodmux with Editor and Tests workspaces, a tabbed build log and a Markdown preview side by side](docs/workspace.png)
 
-[Download v0.6.0](https://github.com/MadMadOctopus/bloodmux/releases/tag/v0.6.0) · [Install](docs/install.md) · [Build from source](docs/build.md) · [User guide](docs/commands.md) · [Keyboard shortcuts](docs/commands.md#window-controls) · [Linux guide](linux/README.md)
+[Download v0.6.1](https://github.com/MadMadOctopus/bloodmux/releases/tag/v0.6.1) · [Install](docs/install.md) · [Agent skill](skills/bloodmux/SKILL.md) · [Build from source](docs/build.md) · [User guide](docs/commands.md) · [Keyboard shortcuts](docs/commands.md#window-controls) · [Linux guide](linux/README.md)
+
+## Use Bloodmux with a coding agent
+
+Paste this prompt into your coding agent to get started.
+
+```text
+Set up Bloodmux from https://github.com/MadMadOctopus/bloodmux and read its skill.
+```
+
+The [Bloodmux skill](skills/bloodmux/SKILL.md) shows agents how to target the right session on Windows, WSL or Linux, arrange panes, run jobs, read logs and recover layouts. For example, ask the agent to run your tests in a background workspace and report the exit code and first failure without disturbing the active pane.
+
+[Download the standalone skill](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.1/Bloodmux-0.6.1-skill.zip) or use the copy [included in each package](docs/install.md#coding-agent-skill).
 
 ## Work in panes
 
@@ -17,8 +29,8 @@ Bloodmux is a native terminal multiplexer for **Windows and Linux**, written in 
 
 | Platform | Download | Script |
 | --- | --- | --- |
-| Windows x64 | [Installer (MSI)](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.0/Bloodmux-0.6.0-windows-x64.msi) · [Portable ZIP with MuxBench](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.0/Bloodmux-0.6.0-windows-x64-portable.zip) | [PowerShell](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.0/install.ps1) |
-| Ubuntu 24.04 amd64 | [Debian package](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.0/bloodmux_0.6.0_amd64.deb) · [Linux archive](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.0/Bloodmux-Linux-x86_64.tar.gz) | [Bash](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.0/install.sh) |
+| Windows x64 | [Installer (MSI)](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.1/Bloodmux-0.6.1-windows-x64.msi) · [Portable ZIP with MuxBench](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.1/Bloodmux-0.6.1-windows-x64-portable.zip) | [PowerShell](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.1/install.ps1) |
+| Ubuntu 24.04 amd64 | [Debian package](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.1/bloodmux_0.6.1_amd64.deb) · [Linux archive](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.1/Bloodmux-Linux-x86_64.tar.gz) | [Bash](https://github.com/MadMadOctopus/bloodmux/releases/download/v0.6.1/install.sh) |
 
 The [installation guide](docs/install.md) covers checksums, script options, updates and removal. The Windows files are unsigned. You can run all the packages without installing the Blood compiler.
 
@@ -26,8 +38,8 @@ The [installation guide](docs/install.md) covers checksums, script options, upda
 
 | Platform | Shells | Desktop |
 | --- | --- | --- |
-| Windows x64 · 0.6.0 | Windows PowerShell, PowerShell 7, Command Prompt and WSL | ConPTY, Direct2D and DirectWrite with a GDI fallback |
-| Linux x86-64 · 0.6.0 | Bash, sh, Zsh and Fish | Linux PTYs, SDL2, Cairo and Pango on X11 or Wayland |
+| Windows x64 · 0.6.1 | Windows PowerShell, PowerShell 7, Command Prompt and WSL | ConPTY, Direct2D and DirectWrite with a GDI fallback |
+| Linux x86-64 · 0.6.1 | Bash, sh, Zsh and Fish | Linux PTYs, SDL2, Cairo and Pango on X11 or Wayland |
 
 Run `bloodmux` in a new terminal after installation. For a portable copy, run `bloodmux.exe` on Windows or `./bloodmux` on Linux. Keep the `wsl` folder beside the Windows executable so WSL panes can call the Windows host.
 

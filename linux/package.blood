@@ -1,6 +1,6 @@
 Package {
     name: "bloodmux"
-    version: "0.6.0"
+    version: "0.6.1"
     entry: "bloodmux.main"
     ffi: Ffi {
         symbols: [

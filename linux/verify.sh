@@ -42,10 +42,19 @@ bm --version
 bm new-session -d -s "$s" -n Build "$profile"
 trap cleanup EXIT
 expect "$(bm list-sessions)" "$s:"
-bm new-window -dt "$s:" -n Monitor empty
+pane=$(bm display-message -p -t "$s:Build.0" '#{pane_id}')
+[[ $pane =~ ^%[0-9]+$ ]]
+expect "$(bm list-panes -sJ -t "$s")" "\"pane_id\":\"$pane\""
+bm set-option -p -t "$s:$pane" '@agent-state' waiting
+[[ $(bm show-options -pv -t "$s:$pane" '@agent-state') == waiting ]]
+expect "$(bm events -t "$s")" agent-waiting
+bm set-option -p -t "$s:$pane" '@agent-state' off
+echo 'PASS stable pane ID, agent status and events'
+bm new-window -dE -t "$s:" -n Monitor
 bm send-keys -t "$s:Build.0" "$init" Enter
-bm pipe-pane -t "$s:Build.0" "bloodmux display-message -I -t $s:Monitor.0"
-bm send-keys -t "$s:Build.0" "$result" Enter
+bm pipe-pane -O -t "$s:Build.0" "bloodmux display-message -I -t $s:Monitor.0"
+bm send-keys -t "$s:$pane" -l -- "$result"
+bm send-keys -t "$s:$pane" Enter
 wait_for "$s:Build.0" value=48217
 wait_for "$s:Monitor.0" value=48217
 bm pipe-pane -t "$s:Build.0"
@@ -69,12 +78,21 @@ expect "$(bm list-panes -sJ -t "$s")" '"pane_index":2'
 echo "PASS split, resize ($before to $after columns), tab, select"
 job=$(bm run-shell -bP -t "$s" -F '#{pane_id}' -n Verify "$fail_job")
 code=0
-bm wait-job -t "$s:$job" -T 10 || code=$?
-[[ $code == 7 ]]
+printed=$(bm wait-job -t "$s:$job" -T 10) || code=$?
+[[ $code == 7 && $printed == 7 ]]
+expect "$(bm job-log -t "$s:$job" -r reviewer)" job-output
+increment=$(bm job-log -t "$s:$job" -r reviewer)
+[[ -z $increment ]]
 expect "$(bm job-log -t "$s:$job")" job-output
 bm kill-window -t "$s:Verify"
 expect "$(bm job-log -t "$s:$job")" job-output
-echo 'PASS job exit code and retained output'
+expect "$(bm job-history -J -t "$s")" "$job"
+if bm capture-pane -p -t "$s:$job" 2>/dev/null; then exit 1; fi
+echo 'PASS job exit code, reader cursor, archived log and stale pane ID'
+expect "$(bm capture-pane -pJ -S -40 -t "$s:Monitor.0")" value=48217
+bm find -t "$s:Monitor.0" value=48217
+expect "$(bm read-selection -t "$s:Monitor.0")" value=48217
+echo 'PASS printed history and selection'
 if [[ $bin != *.exe ]]; then
     bm send-keys -t "$s:Build.0" 'cd /tmp' Enter
     for i in {1..50}; do

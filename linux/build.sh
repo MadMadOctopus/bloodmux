@@ -18,6 +18,8 @@ case ${1:-build} in
     blood build --release -o bloodmux
     install -Dm755 bloodmux "$root/dist/linux-x86_64/bloodmux"
     if [[ ${1:-build} == package ]]; then
+      cd "$root"
+      skill=(skills/bloodmux/{SKILL.md,agents/openai.yaml,references/*.md})
       cd "$root/dist"
       install -Dm644 "$root/linux/README.md" linux-x86_64/README.md
       install -Dm644 "$root/docs/commands.md" linux-x86_64/docs/commands.md
@@ -26,8 +28,9 @@ case ${1:-build} in
       install -m644 "$root/LICENSE" "$root/package.lock" "$root/bloodmux.conf.example" linux-x86_64/
       install -d linux-x86_64/notices
       install -m644 "$root"/notices/* linux-x86_64/notices/
+      for file in "${skill[@]}"; do install -Dm644 "$root/$file" "linux-x86_64/$file"; done
       archive=Bloodmux-Linux-x86_64.tar.gz
-      tar --owner=0 --group=0 -czf "$archive" linux-x86_64/{bloodmux,README.md,LICENSE,package.lock,bloodmux.conf.example,docs/commands.md,docs/licensing.md,linux/README.md,notices}
+      tar --owner=0 --group=0 -czf "$archive" linux-x86_64/{bloodmux,README.md,LICENSE,package.lock,bloodmux.conf.example,docs/commands.md,docs/licensing.md,linux/README.md,notices} "${skill[@]/#/linux-x86_64/}"
       sha256sum "$archive" > "$archive.sha256"
     fi
     ;;

@@ -1,6 +1,6 @@
 namespace bloodmux
 
-priv const VERSION: str = "0.6.0"
+priv const VERSION: str = "0.6.1"
 priv fn help() -> str {
     "Windows $HELP".replace("PROFILES","powershell|wsl|pwsh|cmd").replace("ALIAS_EXAMPLE","Set-Alias tmux bloodmux (PowerShell) or alias tmux=bloodmux (WSL)")
 }

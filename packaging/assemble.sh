@@ -13,10 +13,11 @@ out="$PWD/dist/release-$version"
 prefix="Bloodmux-$version"
 source="$prefix-source"
 msi="$prefix-windows-x64.msi"
+skill="$prefix-skill.zip"
 zip="$prefix-windows-x64-portable.zip"
 deb="bloodmux_${version}_amd64.deb"
 linux="Bloodmux-Linux-x86_64.tar.gz"
-for f in "$msi" "$zip" "$deb"; do test -s "$out/$f"; done
+for f in "$msi" "$zip" "$skill" "$deb"; do test -s "$out/$f"; done
 for pair in "install.ps1:$msi" "install.sh:$deb"; do
     digest=$(sha256sum "$out/${pair#*:}" | cut -d' ' -f1)
     grep -Fqi "$digest" "packaging/${pair%:*}" || {
@@ -35,8 +36,8 @@ tar --concatenate --file="$tmp/main.tar" "$tmp/blood.tar"
 gzip -n6c "$tmp/main.tar" > "$out/$source.tar.gz"
 cd "$out"
 tar -tzf "$source.tar.gz" > "$tmp/paths"
-for f in bloodmux/main.blood bloodmux/linux/host_linux.blood bloodmux/packaging/windows.wxs bloodmux/LICENSE blood/pkg/pty/pty.c blood/LICENSE; do
+for f in bloodmux/main.blood bloodmux/skills/bloodmux/SKILL.md bloodmux/linux/host_linux.blood bloodmux/packaging/windows.wxs bloodmux/LICENSE blood/pkg/pty/pty.c blood/LICENSE; do
     grep -Fxq "$source/$f" "$tmp/paths"
 done
-sha256sum "$msi" "$zip" "$deb" "$linux" install.ps1 install.sh "$source.tar.gz" > SHA256SUMS.txt
+sha256sum "$msi" "$zip" "$skill" "$deb" "$linux" install.ps1 install.sh "$source.tar.gz" > SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt

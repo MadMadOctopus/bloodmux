@@ -1,6 +1,6 @@
 # Bloodmux roadmap
 
-See the [user guide](docs/commands.md) for the features available today. The [v0.6.0 installers](docs/install.md) cover per-user Windows installation, APT installation from a local package, and shell scripts.
+See the [user guide](docs/commands.md) for the features available today. The [v0.6.1 installers](docs/install.md) cover per-user Windows installation, APT installation from a local package, and shell scripts.
 
 ## Standard Windows and Linux installation
 
@@ -15,9 +15,9 @@ Make Bloodmux available on PATH from a fresh shell without installing the Blood 
 
 ## A skill for coding agents
 
-Ship a reusable `SKILL.md` and supporting examples that teach coding agents to operate the released Bloodmux CLI on Windows, in WSL and on native Linux.
+Ship a reusable [Bloodmux skill](skills/bloodmux/SKILL.md) and supporting examples that teach coding agents to operate the released Bloodmux CLI on Windows, in WSL and on native Linux.
 
-- [ ] Explain the supported package-manager commands, version checks, session discovery, JSON output, stable pane IDs, named targets and differences in shell quoting and paths. Show how to identify the intended host from WSL.
-- [ ] Include tested workflows for arranging workspaces, sending literal text and keys, reading selections and history, piping output, waiting for jobs, following logs and reporting agent state.
-- [ ] Cover missing targets, timeouts, partial output, stale IDs and recovery. Distinguish reading output from sending input that can execute commands. Show how to clean up only resources the agent created.
-- [ ] Give a fresh agent the skill and a test project. Verify that it can create an isolated workspace, run a job, diagnose a failure from its logs, report the result and clean up while leaving unrelated sessions intact.
+- [x] Explain the supported package-manager commands, version checks, session discovery, JSON output, stable pane IDs, named targets and differences in shell quoting and paths. Show how to identify the intended host from WSL.
+- [x] Include tested workflows for arranging workspaces, sending literal text and keys, reading selections and history, piping output, waiting for jobs, following logs and reporting agent state.
+- [x] Cover missing targets, timeouts, partial output, stale IDs and recovery. Distinguish reading output from sending input that can execute commands. Show how to clean up only resources the agent created.
+- [x] Give a fresh agent the skill and a test project. Verify that it can create an isolated workspace, run a job, diagnose a failure from its logs, report the result and clean up while leaving unrelated sessions intact.

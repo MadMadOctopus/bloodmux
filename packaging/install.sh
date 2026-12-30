@@ -3,8 +3,8 @@
 set -euo pipefail
 
 install_bloodmux() {
-    local version=0.6.0
-    local expected=3c956b82650100b6451c28f8a1570fdc5e4ccf92e2ff0a7e7383f38fe8bd82ce
+    local version=0.6.1
+    local expected=d5e349caf5dba841ea30abf73862f401068071252f27b5f630b25bcf70dae5a5
     local file="bloodmux_${version}_amd64.deb"
     local url="https://github.com/MadMadOctopus/bloodmux/releases/download/v$version/$file"
     local package='' verify=no

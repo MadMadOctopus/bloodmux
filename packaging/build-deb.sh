@@ -24,6 +24,9 @@ install -m644 LICENSE package.lock bloodmux.conf.example "$doc/"
 install -m644 docs/{commands,licensing}.md "$doc/docs/"
 install -m644 linux/README.md "$doc/linux/"
 install -m644 notices/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} "$doc/notices/"
+for file in skills/bloodmux/{SKILL.md,agents/openai.yaml,references/*.md}; do
+    install -Dm644 "$file" "$dest/usr/share/bloodmux/$file"
+done
 cat > "$doc/copyright" <<'COPYRIGHT'
 Upstream-Name: Bloodmux
 Source: https://github.com/MadMadOctopus/bloodmux

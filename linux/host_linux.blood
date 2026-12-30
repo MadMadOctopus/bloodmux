@@ -1,6 +1,6 @@
 namespace bloodmux
 
-priv const VERSION: str = "0.6.0"
+priv const VERSION: str = "0.6.1"
 
 priv fn help() -> str {
     "Linux $HELP".replace("PROFILES","bash|sh|zsh|fish").replace("ALIAS_EXAMPLE","alias tmux=bloodmux")

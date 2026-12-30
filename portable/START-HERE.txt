@@ -1,8 +1,12 @@
-BLOODMUX 0.6.0  |  Windows x64
+BLOODMUX 0.6.1  |  Windows x64
 
 Extract the entire Bloodmux folder to a writable location and keep it together.
 Use Windows 10 version 1809 or newer, or Windows 11, with Windows PowerShell
 5.1. Running a built copy does not require the Blood compiler.
+
+Coding agents
+  Point your agent at skills\bloodmux\SKILL.md. Keep its references and
+  agents folders together when copying the skill.
 
 Try the app
   Double-click bloodmux.exe. Choose + Tab in a tile or press Ctrl+Shift+T

@@ -27,6 +27,10 @@ bash packaging/build-deb.sh
 
 Check the control metadata with `dpkg-deb -I`, verify dependencies with `apt-get -s install ./path/to/package.deb` and test the installed executable. There are no maintainer scripts. The package owns the executable, desktop file, icon, manual page and documentation.
 
+## Coding agent skill
+
+The Windows build creates the standalone `Bloodmux-VERSION-skill.zip` with a top-level `bloodmux` folder. Check every packaged copy against [the skill](../skills/bloodmux/SKILL.md), including its metadata and references. Keep the WiX file list in sync when adding files. Run the CLI scenario above against both hosts and check that the skill distinguishes native Linux from Windows sessions reached through WSL.
+
 ## Prepare the release
 
 1. Review the final MSI and Debian package and set the matching version and SHA-256 digests in the two installer scripts. A rebuilt MSI can have a new digest even with identical input. Check the installers' `-VerifyOnly` and `--verify-only` paths with both valid and invalid local packages.

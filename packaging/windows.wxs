@@ -43,6 +43,36 @@
                 <RemoveFolder Id="RemoveDocs" On="uninstall" />
               </Component>
             </Directory>
+            <Directory Id="Skills" Name="skills">
+              <Directory Id="BloodmuxSkill" Name="bloodmux">
+                <Component Id="AgentSkill" Guid="C9FF4E21-774E-49EB-96D2-10C17BBF6D6A" Win64="yes">
+                  <RegistryValue Root="HKCU" Key="Software\Bloodmux\Install" Name="Skill"
+                                 Value="$(var.Version)" Type="string" KeyPath="yes" />
+                  <File Id="SkillMarkdown" Source="$(var.App)\skills\bloodmux\SKILL.md" />
+                  <RemoveFolder Id="RemoveSkill" On="uninstall" />
+                  <RemoveFolder Id="RemoveSkills" Directory="Skills" On="uninstall" />
+                </Component>
+                <Directory Id="Agents" Name="agents">
+                  <Component Id="AgentMetadata" Guid="A170EEC6-D545-48B2-BC83-3661F5229AA2" Win64="yes">
+                    <RegistryValue Root="HKCU" Key="Software\Bloodmux\Install" Name="SkillMetadata"
+                                   Value="$(var.Version)" Type="string" KeyPath="yes" />
+                    <File Id="OpenAI" Source="$(var.App)\skills\bloodmux\agents\openai.yaml" />
+                    <RemoveFolder Id="RemoveAgents" On="uninstall" />
+                  </Component>
+                </Directory>
+                <Directory Id="References" Name="references">
+                  <Component Id="AgentReferences" Guid="DD8A57ED-079D-41A9-B685-551597234667" Win64="yes">
+                    <RegistryValue Root="HKCU" Key="Software\Bloodmux\Install" Name="SkillReferences"
+                                   Value="$(var.Version)" Type="string" KeyPath="yes" />
+                    <File Id="Hosts" Source="$(var.App)\skills\bloodmux\references\hosts.md" />
+                    <File Id="Jobs" Source="$(var.App)\skills\bloodmux\references\jobs.md" />
+                    <File Id="Panes" Source="$(var.App)\skills\bloodmux\references\panes.md" />
+                    <File Id="Recovery" Source="$(var.App)\skills\bloodmux\references\recovery.md" />
+                    <RemoveFolder Id="RemoveReferences" On="uninstall" />
+                  </Component>
+                </Directory>
+              </Directory>
+            </Directory>
             <Directory Id="WSL" Name="wsl">
               <Component Id="Launcher" Guid="B143306D-DA16-49CD-8F9C-71C275DDCE10" Win64="yes">
                 <RegistryValue Root="HKCU" Key="Software\Bloodmux\Install" Name="Launcher"
@@ -68,6 +98,9 @@
     <Feature Id="Main" Title="Bloodmux" Level="1">
       <ComponentRef Id="Application" />
       <ComponentRef Id="Documentation" />
+      <ComponentRef Id="AgentSkill" />
+      <ComponentRef Id="AgentMetadata" />
+      <ComponentRef Id="AgentReferences" />
       <ComponentRef Id="Launcher" />
       <ComponentRef Id="Credits" />
     </Feature>

@@ -6,8 +6,8 @@ param(
     [string]$PackagePath
 )
 $ErrorActionPreference = 'Stop'
-$version = '0.6.0'
-$expected = '0136bd1bb7c0b8c4e05e80441ed3dc34911a03a63104fb50e323a67fab28773b'
+$version = '0.6.1'
+$expected = '50e11dbfb8831f64970a1e15b956ffb428ebb988124fdfb138992b389e5a8791'
 $name = "Bloodmux-$version-windows-x64.msi"
 $uri = "https://github.com/MadMadOctopus/bloodmux/releases/download/v$version/$name"
 if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitOperatingSystem) {

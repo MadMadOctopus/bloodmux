@@ -13,7 +13,7 @@ $out = "$root\dist\release-$version"
 $bin = "$root\dist\windows-$version"
 $work = "$root\dist\stage-$([guid]::NewGuid().ToString('N'))"
 $app = "$work\Bloodmux"
-New-Item -ItemType Directory -Force -Path $out,$bin,$app,"$app\benchmark","$app\docs","$app\linux","$app\wsl" | Out-Null
+New-Item -ItemType Directory -Force -Path $out,$bin,$app,"$app\benchmark","$app\docs","$app\linux","$app\wsl","$app\skills" | Out-Null
 
 function Build-BloodProgram([string]$folder, [string]$name) {
     Push-Location -LiteralPath $folder
@@ -44,6 +44,7 @@ if (!$ReuseBinaries) {
 }
 if ((& "$bin\bloodmux.exe" --version) -ne "Bloodmux $version") { throw 'Wrong Windows version' }
 Copy-Item -LiteralPath "$bin\bloodmux.exe","$bin\Run-Benchmark.exe","$root\LICENSE","$root\bloodmux.ico","$root\bloodmux.conf.example","$root\package.lock","$root\portable\START-HERE.txt" -Destination $app
+Copy-Item -LiteralPath "$root\skills\bloodmux" -Recurse -Destination "$app\skills"
 Copy-Item -LiteralPath "$root\notices" -Recurse -Destination $app
 Copy-Item -LiteralPath "$root\docs\commands.md","$root\docs\licensing.md" -Destination "$app\docs"
 Copy-Item -LiteralPath "$root\linux\README.md" -Destination "$app\linux"
@@ -69,4 +70,17 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = "Bloodmux-$version-windows-x64-portable.zip"
 [IO.Compression.ZipFile]::CreateFromDirectory($app,"$work\$zip",[IO.Compression.CompressionLevel]::Optimal,$true)
 Copy-Item -LiteralPath "$work\$zip" -Destination $out -Force
-Get-FileHash -Algorithm SHA256 -LiteralPath "$out\$msi","$out\$zip"
+
+# Use POSIX member names even when building the cross-platform skill on Windows.
+Add-Type -AssemblyName System.IO.Compression
+$skillZip = "Bloodmux-$version-skill.zip"
+$archive = [IO.Compression.ZipFile]::Open("$work\$skillZip",[IO.Compression.ZipArchiveMode]::Create)
+try {
+    foreach ($file in Get-ChildItem -LiteralPath "$app\skills\bloodmux" -File -Recurse) {
+        $entry = $file.FullName.Substring("$app\skills\".Length).Replace('\','/')
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,$file.FullName,$entry)
+    }
+    [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,"$root\LICENSE","bloodmux/LICENSE")
+} finally { $archive.Dispose() }
+Copy-Item -LiteralPath "$work\$skillZip" -Destination $out -Force
+Get-FileHash -Algorithm SHA256 -LiteralPath "$out\$msi","$out\$zip","$out\$skillZip"

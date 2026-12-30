@@ -1,0 +1,4 @@
+interface:
+  display_name: "Bloodmux"
+  short_description: "Control terminal panes and jobs across Windows and Linux"
+  default_prompt: "Use $bloodmux to inspect the named session and report the status of its jobs."

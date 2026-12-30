@@ -1,6 +1,8 @@
-# Bloodmux 0.6.0 for Linux x86-64
+# Bloodmux 0.6.1 for Linux x86-64
 
 Bloodmux provides tiled and floating terminals, tabs and named workspaces in one desktop window. Each session runs as a Linux process with its own pseudoterminals and local control socket. The executable runs without Windows, WSL, a Blood compiler or a running tmux server.
+
+For a coding agent, open `skills/bloodmux/SKILL.md` in the archive or `/usr/share/bloodmux/skills/bloodmux/SKILL.md` after installing the Debian package. Keep the entire skill folder together.
 
 ## Run the Linux build
 
