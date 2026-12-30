@@ -1,0 +1,157 @@
+namespace bloodmux
+
+test "layout engine finds directional neighbors and resizes the nearest matching divider" {
+    let l = Layout {}
+    let r = Rect { x:10,y:83,w:1010,h:610 }
+    l.split(2,true)
+    l.split(3,false)
+    l.arrange(r)
+    assert l.neighbor(3,.Up) == 2 && l.neighbor(2,.Down) == 3
+    assert l.neighbor(1,.Up) == 1 && l.neighbor(1,.Right) == 2
+    assert l.neighbor(3,.Left) == 1 && l.neighbor(3,.Right) == 3
+    assert l.resize(3,.Left,36)
+    l.arrange(r)
+    assert l.area(1).w == 464 && l.area(3).w == 536
+    assert l.resize(3,.Up,21)
+    l.arrange(r)
+    assert l.area(2).h == 279 && l.area(3).h == 321
+    assert !l.resize(1,.Down,21)
+    assert l.resize(3,.Right,50000)
+    l.arrange(r)
+    assert l.area(3).w == 150 && !l.resize(3,.Right,10)
+    l.zoom = true
+    l.arrange(r)
+    assert l.neighbor(3,.Up) == 2 && l.zoom && l.area(3) == r
+    assert l.resize(3,.Down,21)
+    l.arrange(r)
+    assert !l.zoom && l.area(3).h == 300
+}
+
+test "layout engine floats layer independently and completely collapse tiled subtrees" {
+    let l = Layout {}
+    let r = Rect { x:10,y:83,w:1010,h:610 }
+    l.split(2,true)
+    l.split(3,false)
+    l.arrange(r)
+    l.toggle_float()
+    l.select(2)
+    l.toggle_float()
+    l.arrange(r)
+    assert l.is_float(2) && l.is_float(3)
+    assert l.area(1) == r && l.divider(515,90).is_none()
+    assert l.hit(500,360) == 2 && l.float_at(500,360) == 2
+    let second = l.area(2)
+    let third = l.area(3)
+    l.select(3)
+    let d = l.float_drag(third.x+60,third.y+15,false).get()?
+    assert d.pane == 3 && l.hit(500,360) == 3
+    l.set_float(d.pane,d.frame(r,d.x-40,d.y-30))
+    l.arrange(r)
+    assert l.area(2) == second && l.area(3).x == third.x-40
+    assert l.resize(3,.Right,25)
+    l.arrange(r)
+    assert l.area(3).w == third.w+25 && l.area(2) == second
+    l.select(1)
+    l.toggle_float()
+    l.arrange(r)
+    assert l.floats.len() == 3 && l.hit(500,360) == 1
+    assert l.hit(12,85) == 0
+    l.detach(2)
+    l.toggle_float()
+    l.arrange(r)
+    assert l.floats.len() == 1 && l.area(1) == r && l.area(3).w == third.w+25
+}
+
+test "layout engine keeps one live tile per tab group across anchor changes" {
+    let l = Layout {}
+    let r = Rect { x:10,y:83,w:1010,h:610 }
+    l.split(2,true)
+    l.split(3,false)
+    l.arrange(r)
+    assert l.group(2,1) && l.group(3,1)
+    l.arrange(r)
+    assert l.tab_members(2) == [1,2,3]
+    assert l.hit(12,85) == 3 && l.area(1).w == 0 && l.area(2).w == 0
+    assert l.content(1) == l.content(3) && l.content(3).h == r.h-TAB_BAR
+    assert l.tab_step(1,true) == 3 && l.tab_step(3,false) == 1
+    l.select(2)
+    l.arrange(r)
+    assert l.area(2) == r && l.area(3).w == 0
+    l.split(4,true)
+    l.arrange(r)
+    assert l.area(2).w == 500 && l.area(4).x == 520
+    assert l.neighbor(4,.Left) == 2
+    l.detach(1)
+    l.arrange(r)
+    assert l.tab_members(3) == [2,3] && l.area(2).w == 500 && l.area(4).x == 520
+    l.select(2)
+    l.detach(2)
+    l.arrange(r)
+    assert l.focus == 3 && !l.grouped(3) && l.area(3).h == r.h
+    assert l.area(4).x == 520 && l.content(3) == l.area(3).body(false)
+}
+
+test "layout engine exchanges pane identities between floats, tabs and tiled leaves" {
+    let l = Layout {}
+    let r = Rect { w:1010,h:610 }
+    l.split(2,true)
+    l.split(3,false)
+    l.arrange(r)
+    l.toggle_float()
+    assert l.group(1,2)
+    l.arrange(r)
+    let overlay = l.area(3)
+    assert l.area(1) == r && l.is_float(3)
+    assert l.swap(1,3)
+    l.arrange(r)
+    assert l.focus == 1 && l.is_float(1) && l.area(1) == overlay
+    assert l.tab_members(3) == [2,3] && l.area(3) == r
+    assert l.ungroup(2)
+    l.arrange(r)
+    assert l.tabs.is_empty() && l.area(2).w == 500 && l.area(3).w == 500
+    assert l.group(1,2)
+    l.arrange(r)
+    assert !l.is_float(1) && l.floats.is_empty() && l.grouped(1)
+    l.toggle_float()
+    l.arrange(r)
+    assert l.tabs.is_empty() && l.is_float(1)
+    assert !l.group(2,2) && !l.swap(2,999) && !l.ungroup(3)
+}
+
+test "layout engine reuses every leaf after repeated tab, float, split and swap edits" {
+    let l = Layout {}
+    let r = Rect { x:10,y:83,w:1200,h:690 }
+    for id in 2..=MAX_PANES { l.split(id,id%2 == 0) }
+    l.arrange(r)
+    for step in 0..144 {
+        let id = 1+(step*7)%MAX_PANES
+        let target = 1+(id+step/8)%MAX_PANES
+        l.select(id)
+        match step%8 {
+            0 | 2 => { let _ = l.group(id,target) }
+            1 | 4 => l.toggle_float()
+            3 => { let _ = l.swap(id,target) }
+            5 => l.relocate(id,target,DropEdge { across:step%3 == 0,before:step%5 == 0 })
+            6 => { let _ = l.ungroup(id) }
+            _ => { l.detach(id); l.split(id,step%3 == 0) }
+        }
+        l.arrange(r)
+        assert l.tree.len() == MAX_PANES*2-1 && l.leaf(l.focus) < l.tree.len()
+        let used: Vec<u64> = []
+        for t in l.tabs {
+            assert t.members.len() >= 2 && t.members.contains(t.selected)
+            for pane in t.members {
+                assert !used.contains(pane)
+                if pane != t.selected { assert l.area(pane) == Rect {} }
+                used.push(pane)
+            }
+        }
+        let frames: Vec<u64> = []
+        for f in l.floats {
+            assert !frames.contains(f.pane) && l.area(f.pane) == f.rect.within(r)
+            for t in l.tabs { if t.members.contains(f.pane) { assert t.selected == f.pane } }
+            frames.push(f.pane)
+        }
+        for pane in 1..=MAX_PANES { assert l.leaf(pane) < l.tree.len() }
+    }
+}

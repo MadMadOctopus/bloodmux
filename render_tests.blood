@@ -1,0 +1,258 @@
+namespace bloodmux
+
+priv extern service FrameTest {
+    fn capture(hwnd: u64, dc: u64, flags: u32) -> i32 = "PrintWindow"
+    fn pixels(dc: u64, bmp: u64, first: u32, rows: u32, @ptr mut data: [u8], @ptr mut info: [u32], usage: u32) -> i32 = "GetDIBits"
+}
+
+// A real HWND is read back from the compositor. Headless fixture snapshots
+// exercise the GDI fallback on the same scene.
+priv fn snapshot_test(mut a: App, path: str) needs { Win, std.Unsafe, Direct, FrameTest, std.sys.Fs } fails { std.sys.IoError } {
+    let dc = Win.dc(0)
+    let mem = Win.buffer(dc)
+    let bmp = Win.bitmap(dc,a.w,a.h)
+    let old = Win.select(mem,bmp)
+    let canvas = Canvas { fonts:a.fonts,gdi:mem }
+    if a.hwnd == 0 { render(mut a,mut canvas) }
+    else { assert FrameTest.capture(a.hwnd,mem,3) != 0 } // client only, full content
+    let _ = Win.select(mem,old)
+    let w = a.w.to_u32()
+    let h = a.h.to_u32()
+    let size = w*h*4
+    let header: Vec<u32> = [40,w,h,0x00200001,0,size,0,0,0,0]
+    let pixels = Vec.filled<u8>(size.to_u64(),0)
+    let rows = FrameTest.pixels(dc,bmp,0,h,mut pixels,mut header,0)
+    let _ = Win.delete(bmp)
+    let _ = Win.delete_dc(mem)
+    let _ = Win.release_dc(0,dc)
+    assert rows == a.h
+    let data = std.bytes.Bytes.new()
+    data.push_str("BM")
+    data.push_u32_le(54+size)
+    data.push_u32_le(0)
+    data.push_u32_le(54)
+    for v in header { data.push_u32_le(v) }
+    data.push_bytes(pixels)
+    let bytes = std.bytes.Bytes.into_vec(move data)
+    std.sys.Fs.write(path,bytes)?
+}
+
+test "layout frame and menu render to an offscreen buffer" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Win, Pipe, Direct, FrameTest, std.os.Libc, pty.PtySys } {
+            assert TAB_BAR > GAP
+            if std.sys.Env.var("BLOODMUX_PREVIEW") == .Some("1") {
+                let first = Session.open(1,.PowerShell)?
+                let a = app_start("dev","Editor",0,make_fonts(0),move first)
+                a.w = 1180
+                a.h = 715
+                a.reflow()
+                a.open(.Wsl,true)
+                a.open(.Wsl,false)
+                for _ in 0..600 {
+                    a.pump()
+                    if a.windows[a.active].panes.len() == 3 && !a.windows[a.active].panes[1].term.format_plain(0).trim().is_empty()
+                        && !a.windows[a.active].panes[2].term.format_plain(0).trim().is_empty() { break }
+                    Pipe.sleep(50)
+                }
+                assert a.create_workspace(1,"Build",.Empty,true).is_some()
+                assert a.create_workspace(2,"Server logs",.Empty,true).is_some()
+                a.changed(1)
+                let frame = try snapshot_test(mut a,".tools/frame.bmp")
+                a.menu(.Windows)
+                let picker = try snapshot_test(mut a,".tools/workspace-picker.bmp")
+                a.menu(.Rename)
+                let rename = try snapshot_test(mut a,".tools/workspace-rename.bmp")
+                a.menu(.Menu)
+                let menu = try snapshot_test(mut a,".tools/menu.bmp")
+                a.menu(.Profiles(.Right))
+                let profiles = try snapshot_test(mut a,".tools/profiles.bmp")
+                a.menu(.Close)
+                let r = modal_box(a)
+                a.mx = r.x+55
+                a.my = r.y+118
+                let close = try snapshot_test(mut a,".tools/close.bmp")
+                a.menu(.Paste)
+                let paste = try snapshot_test(mut a,".tools/paste.bmp")
+                a.begin_send()
+                let send = try snapshot_test(mut a,".tools/send.bmp")
+                a.menu(.Normal)
+                a.windows[a.active].layout.toggle_float()
+                a.reflow()
+                let floating = try snapshot_test(mut a,".tools/float.bmp")
+                a.shutdown()
+                assert frame.is_ok() && menu.is_ok() && profiles.is_ok() && floating.is_ok()
+                assert picker.is_ok() && rename.is_ok()
+                assert close.is_ok() && paste.is_ok() && send.is_ok()
+            }
+        }
+    }
+}
+
+test "hardware Direct2D presents text, survives resize and recreates a discarded target" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Win, Pipe, Direct, FrameTest, std.os.Libc, pty.PtySys } {
+            assert std.mem.size_of<TargetProps>() == 28
+            assert std.mem.size_of<HwndProps>() == 24
+            assert std.mem.size_of<Origin>() == 8
+            assert std.mem.size_of<Shape>() == 24
+            assert std.mem.size_of<TextBounds>() == 36
+            if std.sys.Env.var("BLOODMUX_GPU_TEST") == .Some("1") {
+                let first = Session.open(1,.Empty)?
+                let hwnd = create_window("GPU preview",false)
+                assert hwnd != 0
+                let a = app_start("dev","Editor",hwnd,make_fonts(hwnd),move first)
+                let dc = Canvas { fonts:a.fonts }
+                let box = BoxPx {}
+                assert Win.client(hwnd,mut box) != 0
+                a.w = box.right
+                a.h = box.bottom
+                a.reflow()
+                a.open(.Empty,true)
+                assert a.create_workspace(1,"Build",.Empty,true).is_some()
+                a.changed(1)
+                a.windows[0].panes[0].term.feed_str("\x1b[1;36mPowerShell\x1b[0m\r\nPS > bloodmux list-windows\r\n0: Editor* (2 panes) @0\r\n1: Build (1 pane) @1\r\n\r\nPS > ")
+                a.windows[0].panes[1].term.feed_str("\x1b[1;32mWSL\x1b[0m\r\n$ echo 'Hello, 世界'\r\nHello, 世界\r\n\x1b[4m123456789012345678901234567890\x1b[0m\r\n$ ")
+                assert paint(mut a,mut dc,"gpu")
+                assert a.renderer == "direct2d-hardware"
+                let regular = dc.fonts.regular
+                let size = gpu_extent(mut dc,regular,"123456789012345678901234567890")
+                std.sys.Stdio.eprintln("DirectWrite 30 columns = ${size.w} px, grid ${a.fonts.cw*30} px")
+                let cached = gpu_layout(mut dc,regular,"cached")
+                assert cached != 0 && gpu_layout(mut dc,regular,"cached") == cached
+                Pipe.sleep(125)
+                let frame = try snapshot_test(mut a,".tools/d2d-frame.bmp")
+                let original = dc.target
+                a.w -= 64
+                a.h -= 40
+                a.reflow()
+                assert paint(mut a,mut dc,"gpu")
+                assert dc.target == original && dc.size.w == a.w
+                drop_target(mut dc)
+                assert dc.target == 0 && dc.brush == 0
+                a.w = box.right
+                a.h = box.bottom
+                a.reflow()
+                a.windows[0].layout.toggle_float()
+                a.reflow()
+                a.menu(.Rename)
+                assert paint(mut a,mut dc,"gpu")
+                assert dc.target != 0 && dc.brush != 0
+                Pipe.sleep(125)
+                let dialog = try snapshot_test(mut a,".tools/d2d-dialog.bmp")
+                close_graphics(mut dc)
+                let cw = a.fonts.cw
+                a.shutdown()
+                assert frame.is_ok() && dialog.is_ok()
+                assert size.w == 30*cw
+            }
+        }
+    }
+}
+
+// Run each backend in a fresh test process with --release. Time just paint,
+// including snapshot and submission, excluding input parsing and scanout.
+test "redraw scrolling two-pane workload" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Win, Pipe, Direct, std.os.Libc, pty.PtySys } {
+            let backend = std.sys.Env.var("BLOODMUX_RENDER_BENCH") ?? ""
+            assert backend.is_empty() || backend == "auto" || backend == "gpu" || backend == "gdi"
+            if backend == "gpu" || backend == "gdi" {
+                let first = Session.open(1,.Empty)?
+                let hwnd = create_window("Redraw test",false)
+                assert hwnd != 0
+                let a = app_start("dev","Editor",hwnd,make_fonts(hwnd),move first)
+                let dc = Canvas { fonts:a.fonts }
+                let box = BoxPx {}
+                assert Win.client(hwnd,mut box) != 0
+                a.w = box.right
+                a.h = box.bottom
+                a.reflow()
+                a.open(.Empty,true)
+                assert a.windows[0].panes.len() == 2
+                let samples: Vec<f64> = []
+                let first_ms = 0.0
+                for i in 0..340 {
+                    for p in 0..2 {
+                        a.windows[0].panes[p].term.feed_str("\x1b[1;36mworker $p\x1b[0m  job $i  \x1b[32mOK\x1b[0m  built artifacts and ran tests\r\n")
+                    }
+                    let start = std.perf.now_ns()
+                    let ok = paint(mut a,mut dc,backend)
+                    let ms = (std.perf.now_ns()-start).to_f64()/1000000.0
+                    assert ok
+                    if i == 0 { first_ms = ms }
+                    if i >= 40 { samples.push(ms) }
+                }
+                let name = a.renderer.clone()
+                close_graphics(mut dc)
+                a.shutdown()
+                assert name == (if backend == "gpu" { "direct2d-hardware" } else { "gdi" })
+                std.perf.stats.sort_f64(mut samples)
+                let median = std.perf.stats.median_sorted(samples)
+                let p95 = std.perf.stats.quantile_sorted(samples,0.95)
+                std.sys.Stdio.eprintln("redraw_ms $name $first_ms $median $p95")
+            }
+        }
+    }
+}
+
+// Match the first frame of the scrolling test. Time the initial GDI frame
+// plus worker dispatch, and separately the first complete hardware draw.
+test "responsive startup paints content and hands off to hardware" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Win, Pipe, Direct, FrameTest, std.sys.Threads.Live, std.os.Libc, pty.PtySys } {
+            let mode = std.sys.Env.var("BLOODMUX_RENDER_BENCH") ?? ""
+            assert mode.is_empty() || mode == "auto" || mode == "gpu" || mode == "gdi"
+            let inspect = std.sys.Env.var("BLOODMUX_GPU_TEST") == .Some("1")
+            if inspect || mode == "auto" {
+                let first = Session.open(1,.Empty)?
+                let hwnd = create_window("Startup test",false)
+                assert hwnd != 0
+                let a = app_start("dev","Editor",hwnd,make_fonts(hwnd),move first)
+                let dc = Canvas { fonts:a.fonts }
+                let box = BoxPx {}
+                assert Win.client(hwnd,mut box) != 0
+                a.w = box.right
+                a.h = box.bottom
+                a.reflow()
+                a.open(.Empty,true)
+                for p in 0..2 {
+                    a.windows[0].panes[p].term.feed_str("\x1b[1;36mworker $p\x1b[0m  job 0  \x1b[32mOK\x1b[0m  built artifacts and ran tests\r\n")
+                }
+                let jobs = Vec.new_linear<std.sys.Thread<u64>>()
+                let start = std.perf.now_ns()
+                let ok = paint_visible(mut a,mut dc,"auto",mut jobs)
+                let initial = (std.perf.now_ns()-start).to_f64()/1000000.0
+                assert ok && a.renderer == "gdi-starting" && jobs.len() == 1
+                let msg = Message {}
+                if inspect {
+                    let frame = try snapshot_test(mut a,".tools/first-frame.bmp")
+                    assert frame.is_ok()
+                    a.w -= 80
+                    a.h -= 54
+                    a.reflow()
+                    a.windows[0].panes[0].term.feed_str("changed while starting")
+                    assert paint_visible(mut a,mut dc,"auto",mut jobs) && jobs.len() == 1
+                }
+                while !finish_target(mut dc,mut jobs) {
+                    let _ = Win.poll(mut msg,0,0,0,0)
+                    Pipe.sleep(1)
+                }
+                assert paint_visible(mut a,mut dc,"auto",mut jobs)
+                let total = (std.perf.now_ns()-start).to_f64()/1000000.0
+                assert a.renderer == "direct2d-hardware" && dc.size.w == a.w
+                std.sys.Stdio.eprintln("startup_ms auto $initial $total")
+                if inspect {
+                    assert a.windows[0].panes[0].term.format_plain(0).contains("changed while starting")
+                    suspend_graphics(mut a,mut dc)
+                    assert dc.factory == 0 && dc.target == 0 && dc.cache.is_empty()
+                    assert a.renderer == "pending" && a.dirty
+                    assert paint_visible(mut a,mut dc,"auto",mut jobs) && jobs.len() == 1
+                }
+                stop_target(mut dc,move jobs)
+                close_graphics(mut dc)
+                a.shutdown()
+            }
+        }
+    }
+}

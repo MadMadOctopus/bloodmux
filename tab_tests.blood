@@ -1,0 +1,109 @@
+namespace bloodmux
+
+test "the tab button targets the clicked tile, including in a second workspace" {
+    provide { std.sys.Host, Win, std.os.Libc, Clipboard.Live, pty.PtySys } {
+        let a = input_app(Session.open(1,.Empty)?)
+        assert a.create_workspace(1,"Task",.Empty,false).is_some()
+        a.open(.Empty,true)
+        let left = a.windows[1].layout.area(2)
+        let right = a.windows[1].layout.area(3)
+        assert a.windows[1].layout.focus == 3
+        let add = add_tab_box(a.windows[1].layout,2)
+        click_at(mut a,add.x+10,add.y+10)
+        assert a.mode == .Profiles(.Tab) && a.windows[1].layout.focus == 2
+        assert entries(a.mode)[0].2 == .Launch { profile:.PowerShell,split:.Tab }
+        assert entries(a.mode)[1].2 == .Launch { profile:.Wsl,split:.Tab }
+        a.action(.Launch { profile:.Empty,split:.Tab })
+        assert a.active == 1 && a.windows[0].panes.len() == 1
+        assert a.windows[1].layout.area(4) == left && a.windows[1].layout.area(3) == right
+        assert a.windows[1].layout.tab_members(4) == [2,4]
+        let r = tile_tabs(a.windows[1].layout,4)[0].1
+        click_at(mut a,r.x+10,r.y+10)
+        assert a.windows[1].layout.focus == 2
+        let close = close_tab_box(a.windows[1].layout,2)
+        assert close.w > 0
+        click_at(mut a,close.x+10,close.y+10)
+        assert a.mode == .Close
+        assert a.handle_key(13,vt.KeyMods {})
+        assert a.windows[1].layout.focus == 4 && a.windows[1].layout.area(4) == left
+        assert a.windows[1].layout.area(3) == right
+        a.shutdown()
+    }
+}
+
+test "new tab shortcuts and compact sidebar keep workspace actions distinct" {
+    provide { std.sys.Host, Win, std.os.Libc, Clipboard.Live, pty.PtySys } {
+        let a = input_app(Session.open(1,.Empty)?)
+        let mods = vt.KeyMods { ctrl:true,shift:true }
+        assert a.handle_key(84,mods) && a.mode == .Profiles(.Tab)
+        assert a.handle_key(27,vt.KeyMods {})
+        assert a.handle_key(78,mods) && a.mode == .NewWorkspace
+        assert a.handle_key(27,vt.KeyMods {})
+        assert a.handle_key(84,vt.KeyMods { alt:true }) && a.mode == .Profiles(.Tab)
+        assert a.handle_key(27,vt.KeyMods {})
+        let wide = a.windows[0].layout.area(1)
+        let r = side_button(a,.Sidebar)
+        click_at(mut a,r.x+10,r.y+10)
+        assert a.compact && a.windows[0].layout.area(1).w > wide.w
+        click_at(mut a,r.x+10,r.y+10)
+        assert !a.compact && a.windows[0].layout.area(1) == wide
+        for width in [330i32,600,760,1180] {
+            a.w = width
+            a.reflow()
+            let add = add_tab_box(a.windows[0].layout,1)
+            let header = tile_tabs(a.windows[0].layout,1)[0].1
+            assert add.x >= header.x+header.w && header.x > sidebar_width(a)
+            assert add.y+add.h < a.windows[0].layout.content(1).y
+            click_at(mut a,add.x+7,add.y+8)
+            assert a.mode == .Profiles(.Tab)
+            a.menu(.Normal)
+        }
+        a.shutdown()
+    }
+}
+
+test "floating tab groups keep their rectangle through selection, restore and close" {
+    provide { std.sys.Host, Win, std.os.Libc, Clipboard.Live, pty.PtySys } {
+        let a = input_app(Session.open(1,.Empty)?)
+        a.open(.Empty,true)
+        a.action(.Float)
+        let frame = a.windows[0].layout.area(2)
+        let add = add_tab_box(a.windows[0].layout,2)
+        click_at(mut a,add.x+8,add.y+8)
+        assert a.mode == .Profiles(.Tab)
+        a.action(.Launch { profile:.Empty,split:.Tab })
+        assert a.windows[0].layout.is_float(3) && a.windows[0].layout.area(3) == frame
+        assert a.windows[0].layout.area(2) == Rect {}
+        assert run_cli(mut a,["new-tab","-dt","%2","empty"]) == "+"
+        assert a.windows[0].layout.floats.len() == 1 && a.windows[0].layout.floats[0].pane == 3
+        let r = tile_tabs(a.windows[0].layout,3)[0].1
+        click_at(mut a,r.x+10,r.y+10)
+        assert a.windows[0].layout.area(2) == frame && a.windows[0].layout.floats[0].pane == 2
+        let data = snapshot_session(a)
+        a.shutdown()
+        let b = input_app(Session.open(1,.Empty)?)
+        assert restore_session(mut b,data).is_empty()
+        assert b.windows[0].layout.area(2) == frame
+        b.close_pane()
+        assert b.windows[0].layout.area(3) == frame && b.windows[0].layout.is_float(3)
+        b.close_pane()
+        assert !b.windows[0].layout.grouped(4) && b.windows[0].layout.area(4) == frame
+        b.shutdown()
+    }
+}
+
+test "tab creation preserves zoom and a full workspace rejects a tenth terminal" {
+    provide { std.sys.Host, Win, std.os.Libc, Clipboard.Live, pty.PtySys } {
+        let a = input_app(Session.open(1,.Empty)?)
+        a.open(.Empty,true)
+        a.action(.Zoom)
+        assert run_cli(mut a,["new-tab","empty"]) == "+"
+        assert a.windows[0].layout.zoom && a.windows[0].layout.area(3) == a.windows[0].layout.bounds
+        for _ in 3..MAX_PANES { assert run_cli(mut a,["new-tab","empty"]) == "+" }
+        assert run_cli(mut a,["new-tab","empty"]).starts_with("!Nine terminals")
+        assert a.windows[0].panes.len() == MAX_PANES
+        a.action(.Zoom)
+        assert a.windows[0].layout.area(1).w > 0 && a.windows[0].layout.area(MAX_PANES).w > 0
+        a.shutdown()
+    }
+}

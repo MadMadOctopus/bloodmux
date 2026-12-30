@@ -1,0 +1,626 @@
+namespace bloodmux
+
+priv const GAP: i32 = 10
+priv const FOOT: i32 = 29
+priv const PAD: i32 = 12
+priv const TAB_BAR: i32 = 38
+priv const FLOAT_BAR: i32 = 40
+priv const FLOAT_EDGE: i32 = 8
+priv const FLOAT_MIN_W: i32 = 220
+priv const FLOAT_MIN_H: i32 = 126
+priv const MAX_PANES: u64 = 9
+
+@derive(Copy, Eq, std.Json)
+pub struct Rect {
+    x: i32 = 0
+    y: i32 = 0
+    w: i32 = 0
+    h: i32 = 0
+}
+
+pub fn Rect.has(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+pub fn Rect.inset(r: Rect, n: i32) -> Rect {
+    Rect { x: r.x+n, y: r.y+n, w: std.num.max(0, r.w-2*n), h: std.num.max(0, r.h-2*n) }
+}
+
+pub fn Rect.wide(r: Rect) -> bool { r.w * 2 >= r.h * 3 }
+
+// Use the same body for ConPTY sizing, drawing and pointer-to-cell conversion.
+pub fn Rect.body(r: Rect, floating: bool) -> Rect {
+    let header = if floating { FLOAT_BAR } else { TAB_BAR }
+    Rect { y:r.y+header, h:std.num.max(0,r.h-header), ..r }
+}
+
+// Each axis is -1 (near edge), 0 (fixed), or 1 (far edge).
+// With both axes zero the pointer moves the whole frame.
+@derive(Copy)
+pub struct FloatDrag {
+    pane: u64
+    start: Rect
+    x: i32
+    y: i32
+    horizontal: i32
+    vertical: i32
+}
+
+pub fn FloatDrag.cursor(d: FloatDrag) -> u64 {
+    if d.horizontal == 0 && d.vertical == 0 { return 32646 } // SIZEALL
+    if d.horizontal == 0 { return 32645 }
+    if d.vertical == 0 { return 32644 }
+    if d.horizontal == d.vertical { 32642 } else { 32643 }
+}
+
+priv fn drag_axis(lo: i32, length: i32, delta: i32, edge: i32, min_len: i32,
+    bound: i32, span: i32) -> (i32,i32) {
+    let hi = lo+length
+    let end = bound+span
+    let minimum = std.num.min(min_len,length)
+    if edge < 0 {
+        let pos = std.num.clamp(lo+delta,bound,hi-minimum)
+        return (pos,hi-pos)
+    }
+    if edge > 0 { return (lo,std.num.clamp(length+delta,minimum,end-lo)) }
+    (lo,length)
+}
+
+pub fn FloatDrag.frame(d: FloatDrag, bounds: Rect, x: i32, y: i32) -> Rect {
+    let r = d.start.within(bounds)
+    if d.horizontal == 0 && d.vertical == 0 {
+        return Rect { x:r.x+x-d.x, y:r.y+y-d.y, ..r }.within(bounds)
+    }
+    let (left,w) = drag_axis(r.x,r.w,x-d.x,d.horizontal,FLOAT_MIN_W,bounds.x,bounds.w)
+    let (top,h) = drag_axis(r.y,r.h,y-d.y,d.vertical,FLOAT_MIN_H,bounds.y,bounds.h)
+    Rect { x:left, y:top, w, h }
+}
+
+pub fn Rect.within(r: Rect, bounds: Rect) -> Rect {
+    let w = std.num.clamp(r.w,std.num.min(FLOAT_MIN_W,bounds.w),bounds.w)
+    let h = std.num.clamp(r.h,std.num.min(FLOAT_MIN_H,bounds.h),bounds.h)
+    let x = std.num.clamp(r.x,bounds.x,bounds.x+bounds.w-w)
+    let y = std.num.clamp(r.y,bounds.y,bounds.y+bounds.h-h)
+    Rect { x,y,w,h }
+}
+
+// Nodes refer to children by arena index. A leaf holds a stable pane number.
+// Collapsing a parent recycles both children without renumbering any panes.
+@derive(Copy)
+pub struct Node {
+    live: bool = true
+    pane: u64 = 0
+    a: u64 = 0
+    b: u64 = 0
+    across: bool = true
+    ratio: i32 = 500
+    area: Rect = Rect {}
+    grip: Rect = Rect {}
+}
+
+@derive(Copy, Eq)
+pub enum Direction { Left, Right, Up, Down }
+
+@derive(Copy, std.Json)
+pub struct FloatPane {
+    pane: u64
+    rect: Rect
+}
+
+// The first member anchors a tile. All members retain their original tree
+// leaves, so detaching a tab can restore its split without respawning it.
+@derive(std.Json)
+pub struct TabGroup {
+    members: Vec<u64>
+    selected: u64
+}
+
+pub struct Layout {
+    tree: Vec<Node> = [Node { pane: 1 }]
+    focus: u64 = 1
+    zoom: bool = false
+    floats: Vec<FloatPane> = [] // back to front
+    tabs: Vec<TabGroup> = []
+    bounds: Rect = Rect {}
+}
+
+pub fn Layout.leaf(l: Layout, id: u64) -> u64 {
+    if id != 0 {
+        for i in 0..l.tree.len() {
+            if l.tree[i].live && l.tree[i].pane == id { return i }
+        }
+    }
+    l.tree.len()
+}
+
+pub fn Layout.area(l: Layout, id: u64) -> Rect {
+    let i = l.leaf(id)
+    if i == l.tree.len() { Rect {} } else { l.tree[i].area }
+}
+
+priv fn Layout.tab_index(l: Layout, id: u64) -> Option<u64> {
+    for i in 0..l.tabs.len() {
+        if l.tabs[i].members.contains(id) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Layout.anchor(l: Layout, id: u64) -> u64 {
+    if l.tab_index(id) is .Some(g) { l.tabs[g].members[0] } else { id }
+}
+
+priv fn Layout.visible_member(l: Layout, id: u64) -> u64 {
+    if l.tab_index(id) is .Some(g) { l.tabs[g].selected } else { id }
+}
+
+pub fn Layout.grouped(l: Layout, id: u64) -> bool { l.tab_index(id).is_some() }
+
+pub fn Layout.tab_members(l: Layout, id: u64) -> Vec<u64> {
+    let .Some(g) = l.tab_index(id) else { return [] }
+    l.tabs[g].members.clone()
+}
+
+pub fn Layout.tab_step(l: Layout, id: u64, back: bool) -> u64 {
+    let .Some(g) = l.tab_index(id) else { return id }
+    let n = l.tabs[g].members.len()
+    for i in 0..n {
+        if l.tabs[g].members[i] == id {
+            return l.tabs[g].members[(i+(if back { n-1 } else { 1 }))%n]
+        }
+    }
+    id
+}
+
+priv fn Layout.float_index(l: Layout, id: u64) -> Option<u64> {
+    for i in 0..l.floats.len() {
+        if l.floats[i].pane == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Layout.is_float(l: Layout, id: u64) -> bool {
+    !l.zoom && l.float_index(l.visible_member(id)).is_some()
+}
+
+pub fn Layout.content(l: Layout, id: u64) -> Rect {
+    // Hidden tabs receive the same PTY size, even before their first draw.
+    l.area(l.visible_member(id)).body(l.is_float(id))
+}
+
+pub fn Layout.select(mut l: Layout, id: u64) {
+    if l.leaf(id) == l.tree.len() { return }
+    l.focus = id
+    if l.tab_index(id) is .Some(g) {
+        // A floating frame belongs to the group. Its visible tab owns the hit target.
+        if l.float_index(l.tabs[g].selected) is .Some(i) { l.floats[i].pane = id }
+        l.tabs[g].selected = id
+    }
+    if l.float_index(id) is .Some(i) {
+        if i+1 < l.floats.len() {
+            let f = l.floats.remove(i) ?? return
+            l.floats.push(f)
+        }
+    }
+}
+
+pub fn Layout.set_float(mut l: Layout, id: u64, rect: Rect) {
+    let .Some(i) = l.float_index(id) else { return }
+    l.floats[i].rect = rect.within(l.bounds)
+}
+
+pub fn Layout.float_at(l: Layout, x: i32, y: i32) -> u64 {
+    if l.zoom { return 0 }
+    let i = l.floats.len()
+    while i > 0 {
+        i -= 1
+        let id = l.floats[i].pane
+        if l.area(id).has(x,y) { return id }
+    }
+    0
+}
+
+pub fn Layout.float_drag(l: Layout, x: i32, y: i32, alt: bool) -> Option<FloatDrag> {
+    let pane = l.float_at(x,y)
+    if pane == 0 { return .None }
+    let r = l.area(pane)
+    if !r.has(x,y) { return .None }
+    let dx = x-r.x
+    let dy = y-r.y
+    let horizontal: i32 = if dx < FLOAT_EDGE { -1 } else if dx >= r.w-FLOAT_EDGE { 1 } else { 0 }
+    let vertical: i32 = if dy < FLOAT_EDGE { -1 } else if dy >= r.h-FLOAT_EDGE { 1 } else { 0 }
+    if !alt && horizontal == 0 && vertical == 0 && dy >= FLOAT_BAR { return .None }
+    .Some(FloatDrag { pane,start:r, x, y, horizontal, vertical })
+}
+
+pub fn Layout.allocate(mut l: Layout, id: u64) -> u64 {
+    for i in 0..l.tree.len() {
+        if !l.tree[i].live {
+            l.tree[i] = Node { pane: id }
+            return i
+        }
+    }
+    l.tree.push(Node { pane: id })
+    l.tree.len()-1
+}
+
+priv fn Layout.exchange_leaves(mut l: Layout, id: u64, target: u64) {
+    let a = l.leaf(id)
+    let b = l.leaf(target)
+    l.tree[a].pane = target
+    l.tree[b].pane = id
+}
+
+// Moving the anchor out of a group must not move the surviving tile. Give
+// the next member the anchor's tree position before removing the old one.
+priv fn Layout.release_tab(mut l: Layout, id: u64) -> u64 {
+    let .Some(g) = l.tab_index(id) else { return 0 }
+    let first = l.tabs[g].members[0]
+    if id == first {
+        let successor = l.tabs[g].members[1]
+        l.exchange_leaves(id,successor)
+    }
+    if l.tabs[g].selected == id { l.tabs[g].selected = l.tab_step(id,false) }
+    let remaining = l.tabs[g].selected
+    if l.float_index(id) is .Some(i) { l.floats[i].pane = remaining }
+    if l.tabs[g].members.len() == 2 {
+        let _ = l.tabs.remove(g) ?? return 0
+    } else {
+        for j in 0..l.tabs[g].members.len() {
+            if l.tabs[g].members[j] == id {
+                let _ = l.tabs[g].members.remove(j) ?? return 0
+                break
+            }
+        }
+    }
+    remaining
+}
+
+priv fn Layout.release_float(mut l: Layout, id: u64) -> bool {
+    let .Some(i) = l.float_index(id) else { return false }
+    let _ = l.floats.remove(i) ?? return false
+    true
+}
+
+pub fn Layout.group(mut l: Layout, id: u64, target: u64) -> bool {
+    if id == target || l.leaf(id) == l.tree.len() || l.leaf(target) == l.tree.len() { return false }
+    l.zoom = false
+    if l.anchor(id) != l.anchor(target) {
+        let _ = l.release_tab(id)
+        let _ = l.release_float(id)
+        if l.tab_index(target) is .Some(g) { l.tabs[g].members.push(id) }
+        else { l.tabs.push(TabGroup { members:[target,id], selected:target }) }
+    }
+    l.select(id)
+    true
+}
+
+pub fn Layout.ungroup(mut l: Layout, id: u64) -> bool {
+    if l.release_tab(id) == 0 { return false }
+    l.zoom = false
+    l.select(id)
+    true
+}
+
+pub fn Layout.split(mut l: Layout, id: u64, across: bool) {
+    let anchor = l.anchor(l.focus)
+    let i = l.leaf(anchor)
+    if i == l.tree.len() || id == 0 || l.leaf(id) != l.tree.len() { return }
+    let a = l.allocate(anchor)
+    let b = l.allocate(id)
+    l.tree[i] = Node { a, b, across }
+    l.zoom = false
+    l.focus = id
+}
+
+pub fn Layout.detach(mut l: Layout, id: u64) {
+    let remaining = l.release_tab(id)
+    let _ = l.release_float(id)
+    let at = l.leaf(id)
+    if at == l.tree.len() { return }
+    for i in 0..l.tree.len() {
+        let n = l.tree[i]
+        if !n.live || n.pane != 0 || (n.a != at && n.b != at) { continue }
+        let other = if n.a == at { n.b } else { n.a }
+        let sibling = l.tree[other]
+        l.tree[i] = sibling
+        l.tree[other].live = false
+        l.tree[at].live = false
+        if l.focus == id {
+            let j = i
+            while l.tree[j].pane == 0 { j = l.tree[j].a }
+            l.focus = if remaining != 0 { remaining } else { l.visible_member(l.tree[j].pane) }
+        }
+        l.zoom = false
+        return
+    }
+}
+
+@derive(Copy)
+pub struct DropEdge {
+    across: bool
+    before: bool
+}
+
+pub fn Layout.relocate(mut l: Layout, id: u64, target: u64, edge: DropEdge) {
+    if id == target || l.leaf(id) == l.tree.len() || l.leaf(target) == l.tree.len() { return }
+    l.detach(id)
+    let _ = l.release_float(target)
+    l.focus = target
+    l.split(id,edge.across)
+    if edge.before {
+        let anchor = l.anchor(target)
+        l.exchange_leaves(id,anchor)
+    }
+}
+
+priv fn swapped_id(p: u64, id: u64, other: u64) -> u64 {
+    if p == id { other } else if p == other { id } else { p }
+}
+
+// Swap the panes in every role. Identity, scrollback and pipes remain
+// attached to each process while the tile sizes and float frames stay put.
+pub fn Layout.swap(mut l: Layout, id: u64, target: u64) -> bool {
+    if id == target || l.leaf(id) == l.tree.len() || l.leaf(target) == l.tree.len() { return false }
+    l.exchange_leaves(id,target)
+    for f in mut l.floats { f.pane = swapped_id(f.pane,id,target) }
+    for t in mut l.tabs {
+        for j in 0..t.members.len() { t.members[j] = swapped_id(t.members[j],id,target) }
+        t.selected = swapped_id(t.selected,id,target)
+    }
+    let focus = l.focus
+    l.select(focus)
+    true
+}
+
+// A whole branch can consist of floats or inactive tabs. Collapse it as
+// one unit, so it consumes neither the divider nor a share of the tile.
+priv fn Layout.tiled(l: Layout, i: u64) -> bool {
+    let n = l.tree[i]
+    if n.pane != 0 { return !l.is_float(n.pane) && l.anchor(n.pane) == n.pane }
+    l.tiled(n.a) || l.tiled(n.b)
+}
+
+pub fn Layout.place(mut l: Layout, i: u64, r: Rect) {
+    let n = l.tree[i]
+    if n.pane != 0 {
+        let j = l.leaf(l.visible_member(n.pane))
+        l.tree[j].area = r
+        return
+    }
+    l.tree[i].area = r
+    if !l.tiled(n.a) { l.place(n.b,r); return }
+    if !l.tiled(n.b) { l.place(n.a,r); return }
+    let span = std.num.max(0, (if n.across { r.w } else { r.h }) - GAP)
+    let limit = std.num.min(span/2, if n.across { 150 } else { 90 })
+    let cut = std.num.clamp(span*n.ratio/1000, limit, span-limit)
+    if n.across {
+        l.tree[i].grip = Rect { x: r.x + cut, w: GAP, ..r }
+        l.place(n.a, Rect { w: cut, ..r })
+        l.place(n.b, Rect { x: r.x+cut+GAP, w: span-cut, ..r })
+    } else {
+        l.tree[i].grip = Rect { y: r.y + cut, h: GAP, ..r }
+        l.place(n.a, Rect { h: cut, ..r })
+        l.place(n.b, Rect { y: r.y+cut+GAP, h: span-cut, ..r })
+    }
+}
+
+pub fn Layout.arrange(mut l: Layout, r: Rect) {
+    l.bounds = r
+    let focus = l.focus
+    l.select(focus)
+    for n in mut l.tree {
+        n.area = Rect {}
+        n.grip = Rect {}
+    }
+    if l.zoom {
+        let i = l.leaf(l.focus)
+        if i < l.tree.len() { l.tree[i].area = r }
+        return
+    }
+    if l.tiled(0) { l.place(0,r) }
+    for f in l.floats {
+        let i = l.leaf(f.pane)
+        if i < l.tree.len() { l.tree[i].area = f.rect.within(r) }
+    }
+}
+
+pub fn Layout.toggle_float(mut l: Layout) {
+    l.zoom = false
+    let id = l.focus
+    if l.release_float(id) || l.leaf(id) == l.tree.len() { return }
+    let _ = l.release_tab(id)
+    let r = l.bounds
+    // Stagger newly created frames, exposing a title bar on each layer.
+    let step = l.floats.len().to_i32()
+    let offset = if step%2 == 0 { -(step/2) } else { (step+1)/2 }
+    let frame = Rect { x:r.x+r.w/5+offset*32, y:r.y+r.h/5+offset*FLOAT_BAR,
+        w:std.num.max(FLOAT_MIN_W,r.w*3/5), h:std.num.max(FLOAT_MIN_H,r.h*3/5) }
+    l.floats.push(FloatPane { pane:id,rect:frame.within(r) })
+}
+
+pub fn Layout.hit(l: Layout, x: i32, y: i32) -> u64 {
+    let f = l.float_at(x,y)
+    if f != 0 { return f }
+    for n in l.tree {
+        if n.live && n.pane != 0 && n.area.has(x,y) { return n.pane }
+    }
+    0
+}
+
+pub fn Layout.divider(l: Layout, x: i32, y: i32) -> Option<u64> {
+    if l.float_at(x,y) != 0 { return .None }
+    for i in 0..l.tree.len() {
+        if l.tree[i].live && l.tree[i].grip.has(x,y) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Layout.drag(mut l: Layout, i: u64, x: i32, y: i32) {
+    if i >= l.tree.len() { return }
+    let n = l.tree[i]
+    if !n.live || n.pane != 0 || n.grip.w == 0 || n.grip.h == 0 { return }
+    let r = n.area
+    let span = std.num.max(1, (if n.across { r.w } else { r.h }) - GAP)
+    let pos = (if n.across { x-r.x } else { y-r.y }) - GAP/2
+    l.tree[i].ratio = std.num.clamp(pos*1000/span, 50, 950)
+}
+
+// Change axes so left/right and up/down share one projection.
+priv fn projected(r: Rect, across: bool) -> Rect {
+    if across { r } else { Rect { x:r.y,y:r.x,w:r.h,h:r.w } }
+}
+
+pub fn Layout.neighbor(l: Layout, id: u64, dir: Direction) -> u64 {
+    if l.zoom {
+        let normal = Layout { focus:l.focus,tree:l.tree.clone(),tabs:l.tabs.clone(),floats:l.floats.clone() }
+        normal.arrange(l.bounds)
+        return normal.neighbor(id,dir)
+    }
+    let across = dir == .Left || dir == .Right
+    let forward = dir == .Right || dir == .Down
+    let from = l.visible_member(id)
+    let r = projected(l.area(from),across)
+    if r.w <= 0 || r.h <= 0 { return id }
+    let winner = id
+    let best = std.i32.MAX
+    for n in l.tree {
+        if !n.live || n.pane == 0 || n.pane == from || n.area.w <= 0 || n.area.h <= 0 { continue }
+        let t = projected(n.area,across)
+        let dx = t.x+t.w/2-r.x-r.w/2
+        if (forward && dx <= 0) || (!forward && dx >= 0) { continue }
+        let overlap = std.num.min(r.y+r.h,t.y+t.h)-std.num.max(r.y,t.y)
+        if overlap <= 0 { continue }
+        // Prefer adjacent panes with aligned centers. A partially overlapping
+        // floating frame also participates in directional navigation.
+        let gap = if forward { t.x-r.x-r.w } else { r.x-t.x-t.w }
+        let dy = (t.y+t.h/2-r.y-r.h/2).abs()
+        let score = std.num.max(0,gap)*4 + dy
+        if score < best {
+            best = score
+            winner = n.pane
+        }
+    }
+    winner
+}
+
+priv fn Layout.parent(l: Layout, child: u64) -> Option<u64> {
+    for i in 0..l.tree.len() {
+        let n = l.tree[i]
+        if n.live && n.pane == 0 && (n.a == child || n.b == child) { return .Some(i) }
+    }
+    .None
+}
+
+// Move the nearest live divider of the requested orientation. The sign
+// describes the divider's motion, including for rightmost/bottom panes.
+pub fn Layout.resize(mut l: Layout, id: u64, dir: Direction, px: i32) -> bool {
+    if px <= 0 || l.leaf(id) == l.tree.len() { return false }
+    if l.zoom {
+        l.zoom = false
+        let bounds = l.bounds
+        l.arrange(bounds)
+        let ok = l.resize(id,dir,px)
+        if !ok { l.zoom = true; l.arrange(bounds) }
+        return ok
+    }
+    let across = dir == .Left || dir == .Right
+    let amount = std.num.min(px,65535)
+    let delta = if dir == .Right || dir == .Down { amount } else { -amount }
+    if l.is_float(id) {
+        let visible = l.visible_member(id)
+        let r = l.area(visible)
+        let next = if across { Rect { w:r.w+delta,..r } } else { Rect { h:r.h+delta,..r } }
+        let frame = next.within(l.bounds)
+        l.set_float(visible,frame)
+        return frame != r
+    }
+    let at = l.leaf(l.anchor(id))
+    while at > 0 {
+        let .Some(i) = l.parent(at) else { return false }
+        at = i
+        let n = l.tree[i]
+        if n.across != across || n.grip.w == 0 || n.grip.h == 0 { continue }
+        let span = (if across { n.area.w } else { n.area.h }) - GAP
+        if span <= 0 { return false }
+        let min_size = std.num.min(span/2,if across { 150 } else { 90 })
+        let old = if across { n.grip.x-n.area.x } else { n.grip.y-n.area.y }
+        let cut = std.num.clamp(old+delta,min_size,span-min_size)
+        if cut == old { return false }
+        // Invert place()'s integer division, rounding up to avoid losing a pixel.
+        let ratio = std.num.clamp((cut*1000+span-1)/span,50,950)
+        if ratio == n.ratio { return false }
+        l.tree[i].ratio = ratio
+        return true
+    }
+    false
+}
+
+test "nested panes resize, float, zoom and move without losing their positions" {
+    let l = Layout {}
+    let r = Rect { w: 1010, h: 610 }
+    l.split(2, true)
+    l.split(3, false)
+    l.arrange(r)
+    assert l.hit(30,400) == 1
+    assert l.hit(600,400) == 3
+    assert l.divider(505,120) == .Some(0)
+    l.drag(0,605,0)
+    l.arrange(r)
+    assert l.area(1).w == 600
+    l.toggle_float()
+    l.arrange(r)
+    assert l.hit(400,300) == 3
+    assert l.area(2).h == 610
+    l.toggle_float()
+    l.zoom = true
+    l.arrange(r)
+    assert l.area(3) == r
+    assert l.area(1).w == 0
+    l.relocate(3,1,DropEdge { across:false, before:false })
+    l.arrange(r)
+    assert l.hit(120,500) == 3
+    assert l.area(2).h == 610
+    l.detach(3)
+    l.detach(2)
+    l.arrange(r)
+    assert l.area(1) == r
+    assert l.focus == 1
+}
+
+test "floating handles resize from all sides, preserve the opposite edges and stay in bounds" {
+    let l = Layout {}
+    let bounds = Rect { x:10,y:46,w:1000,h:600 }
+    l.arrange(bounds)
+    l.toggle_float()
+    l.arrange(bounds)
+    let r = l.area(1)
+    let cx = r.x+r.w/2
+    let cy = r.y+r.h/2
+    assert l.float_drag(cx,cy,false).is_none()
+    assert l.float_drag(cx,cy,true).is_some()
+    let axes: Vec<i32> = [-1,0,1]
+    for dx in axes {
+        for dy in axes {
+            if dx == 0 && dy == 0 { continue }
+            let x = cx+dx*(r.w/2-1)
+            let y = cy+dy*(r.h/2-1)
+            let d = l.float_drag(x,y,false).get()?
+            assert d.horizontal == dx && d.vertical == dy
+            let next = d.frame(bounds,x+40*dx,y+20*dy)
+            assert next.x == r.x+std.num.min(0,40*dx)
+            assert next.y == r.y+std.num.min(0,20*dy)
+            assert next.x+next.w == r.x+r.w+std.num.max(0,40*dx)
+            assert next.y+next.h == r.y+r.h+std.num.max(0,20*dy)
+            let small = d.frame(bounds,x-2000*dx,y-2000*dy)
+            assert small.w == (if dx == 0 { r.w } else { FLOAT_MIN_W })
+            assert small.h == (if dy == 0 { r.h } else { FLOAT_MIN_H })
+            let large = d.frame(bounds,x+2000*dx,y+2000*dy)
+            assert large == large.within(bounds)
+        }
+    }
+    let title = l.float_drag(cx,r.y+18,false).get()?
+    let clamped = title.frame(bounds,-1000,-1000)
+    assert clamped.x == bounds.x && clamped.y == bounds.y
+    let tiny = Rect { x:10,y:46,w:80,h:60 }
+    assert title.frame(tiny,cx,cy) == tiny
+}

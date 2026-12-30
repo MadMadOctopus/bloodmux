@@ -1,0 +1,128 @@
+namespace muxbench
+
+@derive(std.Json)
+pub struct Workload {
+    client_width: i32
+    client_height: i32
+    dpi: u32
+    idle: Phase
+    messaging: Phase
+    latency: Distribution
+    send_ns: Vec<u64>
+    read_ns: Vec<u64>
+    deadline_misses: u64
+}
+
+priv fn analyze(tx: Vec<u64>, rx: Vec<u64>) -> Option<(Distribution,u64)> {
+    if tx.len() != COUNT+WARMUPS || rx.len() != tx.len() { return .None }
+    let raw: Vec<f64> = []
+    let late: u64 = 0
+    for i in 0..tx.len() {
+        if rx[i] < tx[i] || (i > 0 && tx[i] < rx[i-1]) { return .None }
+        if i < WARMUPS { continue }
+        raw.push(elapsed(tx[i],rx[i]))
+        if rx[i] > tx[WARMUPS]+(i-WARMUPS+1)*PERIOD_NS { late += 1 }
+    }
+    .Some((distribution(raw),late))
+}
+
+priv fn load_test(t: Trial, g: Vec<u64>, pid: u32, hwnd: u64, cores: u64) -> Option<Workload>
+    needs { Native, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let handle = Native.open(0x410,0,pid)
+    if handle == 0 { return .None }
+    defer { let _ = Native.close(handle) }
+    if Native.resize(hwnd,0,0,0,1180,750,0x16) == 0 { return .None }
+    if !invoke(command(t.cli,t.adapter.split,t.session,"","")) { return .None }
+    if !inject(t,"1","receive") || Native.wait(g[LISTENING],20000) != 0 {
+        std.sys.Stdio.eprintln("Receiver did not start in pane 1")
+        return .None
+    }
+    Native.sleep(2000)
+    let r = Bounds {}
+    if Native.client(hwnd,mut r) == 0 { return .None }
+    std.sys.Stdio.eprintln("Measuring two idle PowerShell panes (10 seconds)")
+    let .Some(idle) = measure(handle,hwnd,cores,g,false) else { return .None }
+    std.sys.Stdio.eprintln("Warming up 10 deliveries from pane 0 to pane 1")
+    if !inject(t,"0","send") || Native.wait(g[WARM],20000) != 0 {
+        std.sys.Stdio.eprintln("Sender or receiver failed during warmup")
+        return .None
+    }
+    std.sys.Stdio.eprintln("Measuring 100 messages at 10 per second")
+    let .Some(messaging) = measure(handle,hwnd,cores,g,true) else { return .None }
+    if Native.wait(g[RECEIVED],2000) != 0 { return .None }
+    let end = Bounds {}
+    if Native.client(hwnd,mut end) == 0 || r.w != end.w || r.h != end.h { return .None }
+    let tx = std.sys.Fs.read_text("${t.scratch}.tx") ?? return .None
+    let rx = std.sys.Fs.read_text("${t.scratch}.rx") ?? return .None
+    let send_ns = std.json.decode<Vec<u64>>(tx) ?? return .None
+    let read_ns = std.json.decode<Vec<u64>>(rx) ?? return .None
+    let .Some((latency,deadline_misses)) = analyze(send_ns,read_ns) else { return .None }
+    .Some(Workload { client_width:r.w,client_height:r.h,dpi:Native.dpi(hwnd),
+        idle,messaging,latency,send_ns,read_ns,deadline_misses })
+}
+
+pub struct Launch {
+    visible: f64
+    ready: f64
+    load: Option<Workload>
+}
+
+priv fn observe(t: Trial, g: Vec<u64>, pid: u32, start: u64, load: bool, cores: u64) -> Option<Launch>
+    needs { Native, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let hwnd = window(pid)
+    let visible = elapsed(start,std.perf.now_ns())
+    if hwnd == 0 { std.sys.Stdio.eprintln("No visible window for launched PID $pid"); return .None }
+    if !inject(t,"0","ready") || Native.wait(g[READY],20000) != 0 {
+        std.sys.Stdio.eprintln("The first PowerShell pane did not run the ready probe")
+        return .None
+    }
+    let ready = elapsed(start,std.perf.now_ns())
+    if !load { return .Some(Launch { visible,ready,load:.None }) }
+    let data = load_test(t,g,pid,hwnd,cores)
+    if data.is_none() { return .None }
+    .Some(Launch { visible,ready,load:data })
+}
+
+priv fn launch(t: Trial, app: str, load: bool, cores: u64) -> Option<Launch>
+    needs { Native, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let g = gates(t.session)
+    if g.is_empty() { return .None }
+    defer { close_gates(g) }
+    if !put("MUXBENCH_TRIAL",std.json.encode(t)) { return .None }
+    let cmd = command(app,t.adapter.launch,t.session,"","")
+    cmd.timeout_ns = 0
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdout = .Null
+    opts.stderr = .Null
+    let start = std.perf.now_ns()
+    let child = std.sys.spawn_io(cmd,opts) catch {
+        std.sys.IoError { kind,.. } => { std.sys.Stdio.eprintln("Launch failed ($kind)"); return .None }
+    }
+    let data = observe(t,g,child.pid(),start,load,cores)
+    // Only shut down this newly launched, uniquely named test session.
+    let stopped = invoke(command(t.cli,t.adapter.stop,t.session,"",""))
+    if (child.wait_within(5000000000) ?? .None).is_none() {
+        child.abort()
+        std.sys.Stdio.eprintln("Test host failed to shut down on request")
+        return .None
+    }
+    let status = child.close_exit() ?? return .None
+    if !stopped || status != (.Code { code:0 }) { return .None }
+    data
+}
+
+test "delivery rejects missing, overlapping or backwards timestamps and removes warmups" {
+    let tx: Vec<u64> = []
+    let rx: Vec<u64> = []
+    for i in 0..WARMUPS+COUNT {
+        tx.push(i*PERIOD_NS)
+        rx.push(i*PERIOD_NS+(if i < WARMUPS { 3000000 } else { 2000000 }))
+    }
+    let (d,late) = analyze(tx,rx).get()?
+    assert d.raw_ms.len() == COUNT && d.mean_ms == 2.0 && late == 0
+    assert analyze([],rx).is_none()
+    rx[20] = tx[20]-1
+    assert analyze(tx,rx).is_none()
+    rx[20] = tx[21]+1
+    assert analyze(tx,rx).is_none()
+}

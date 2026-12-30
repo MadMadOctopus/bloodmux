@@ -1,0 +1,227 @@
+namespace bloodmux
+
+// Win64 ABI. The main loop owns the HWND, GDI handles and all terminal sessions.
+@repr(C)
+@derive(Copy)
+pub struct BoxPx {
+    left: i32 = 0
+    top: i32 = 0
+    right: i32 = 0
+    bottom: i32 = 0
+}
+
+// WNDCLASSW on Win64. Windows owns the frame and dispatches unhandled
+// messages to DefWindowProcW, including synchronous WM_NCHITTEST requests.
+@repr(C)
+pub struct WindowClass {
+    style: u32 = 8 // CS_DBLCLKS
+    proc: u64
+    class_extra: i32 = 0
+    window_extra: i32 = 0
+    instance: u64
+    icon: u64 = 0
+    cursor: u64
+    background: u64 = 0
+    menu: u64 = 0
+    name: u64
+}
+
+pub extern service Win {
+    fn browse(hwnd: u64, @ptr action: [u16], @ptr url: [u16], parameters: u64, directory: u64, show: i32) -> i64 = "ShellExecuteW"
+    fn module(@ptr name: Option<[u16]>) -> u64 = "GetModuleHandleW"
+    fn proc_address(module: u64, name: std.ffi.CStr) -> Option<Handle> = "GetProcAddress"
+    fn register(cls: WindowClass) -> u16 = "RegisterClassW"
+    fn image(instance: u64, id: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW"
+    fn destroy_icon(icon: u64) -> i32 = "DestroyIcon"
+    fn dpi(hwnd: u64) -> u32 = "GetDpiForWindow"
+    fn metric(index: i32, dpi: u32) -> i32 = "GetSystemMetricsForDpi"
+    fn send(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 = "SendMessageW"
+    fn last_error() -> u32 = "GetLastError"
+    fn create(ex: u32, @ptr class_name: [u16], @ptr caption: [u16], style: u32,
+        x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn show(hwnd: u64, state: i32) -> i32 = "ShowWindow"
+    fn keyboard_focus() -> u64 = "GetFocus"
+    fn foreground_window() -> u64 = "GetForegroundWindow"
+    fn blink_time() -> u32 = "GetCaretBlinkTime"
+    fn focus(hwnd: u64) -> u64 = "SetFocus"
+    fn foreground(hwnd: u64) -> i32 = "SetForegroundWindow"
+    fn alive(hwnd: u64) -> i32 = "IsWindow"
+    fn minimized(hwnd: u64) -> i32 = "IsIconic"
+    fn destroy(hwnd: u64) -> i32 = "DestroyWindow"
+    fn dark(hwnd: u64, attr: u32, mut value: i32, bytes: u32) -> i32 = "DwmSetWindowAttribute"
+    fn client(hwnd: u64, mut area: BoxPx) -> i32 = "GetClientRect"
+    fn poll(mut msg: Message, hwnd: u64, lo: u32, hi: u32, remove: u32) -> i32 = "PeekMessageW"
+    fn translate(msg: Message) -> i32 = "TranslateMessage"
+    fn dispatch(msg: Message) -> u64 = "DispatchMessageW"
+    fn wait(count: u32, list: u64, ms: u32, mask: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx"
+    fn key(vk: i32) -> i16 = "GetKeyState"
+    fn capture(hwnd: u64) -> u64 = "SetCapture"
+    fn release() -> i32 = "ReleaseCapture"
+    fn cursor(module: u64, id: u64) -> u64 = "LoadCursorW"
+    fn set_cursor(icon: u64) -> u64 = "SetCursor"
+    fn validate(hwnd: u64, rect: u64) -> i32 = "ValidateRect"
+    fn dc(hwnd: u64) -> u64 = "GetDC"
+    fn release_dc(hwnd: u64, dc: u64) -> i32 = "ReleaseDC"
+    fn buffer(dc: u64) -> u64 = "CreateCompatibleDC"
+    fn bitmap(dc: u64, w: i32, h: i32) -> u64 = "CreateCompatibleBitmap"
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC"
+    fn select(dc: u64, obj: u64) -> u64 = "SelectObject"
+    fn delete(obj: u64) -> i32 = "DeleteObject"
+    fn blit(dst: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, op: u32) -> i32 = "BitBlt"
+    fn brush(color: u32) -> u64 = "CreateSolidBrush"
+    fn fill(dc: u64, r: BoxPx, brush: u64) -> i32 = "FillRect"
+    fn rounded(dc: u64, left: i32, top: i32, right: i32, bottom: i32, ew: i32, eh: i32) -> i32 = "RoundRect"
+    fn stock(index: i32) -> u64 = "GetStockObject"
+    fn font(height: i32, width: i32, angle: i32, orientation: i32, weight: i32, italic: u32, underline: u32,
+        strike: u32, charset: u32, precision: u32, clip: u32, quality: u32, pitch: u32, @ptr name: [u16]) -> u64 = "CreateFontW"
+    fn measure(dc: u64, @ptr data: [u16], n: i32, mut size: Extent) -> i32 = "GetTextExtentPoint32W"
+    fn transparent(dc: u64, mode: i32) -> i32 = "SetBkMode"
+    fn ink(dc: u64, color: u32) -> u32 = "SetTextColor"
+    fn print(dc: u64, x: i32, y: i32, @ptr data: [u16], n: i32) -> i32 = "TextOutW"
+    fn save(dc: u64) -> i32 = "SaveDC"
+    fn restore(dc: u64, level: i32) -> i32 = "RestoreDC"
+    fn clip(dc: u64, x: i32, y: i32, x2: i32, y2: i32) -> i32 = "IntersectClipRect"
+    fn open_clip(hwnd: u64) -> i32 = "OpenClipboard"
+    fn close_clip() -> i32 = "CloseClipboard"
+    fn empty_clip() -> i32 = "EmptyClipboard"
+    fn get_clip(format: u32) -> u64 = "GetClipboardData"
+    fn set_clip(format: u32, data: u64) -> u64 = "SetClipboardData"
+    fn alloc(flags: u32, size: u64) -> u64 = "GlobalAlloc"
+    fn free(block: u64) -> u64 = "GlobalFree"
+    fn size(block: u64) -> u64 = "GlobalSize"
+    fn lock(block: u64) -> u64 = "GlobalLock"
+    fn unlock(block: u64) -> i32 = "GlobalUnlock"
+    fn copy_out(ptr: u64, @ptr data: [u16]) -> u64 = "lstrcpyW"
+    fn copy_in(@ptr mut data: [u16], ptr: u64, len: i32) -> u64 = "lstrcpynW"
+}
+
+pub layer Clipboard.Live: Clipboard needs { Win } {
+    fn read(hwnd: u64) -> str { clipboard_read(hwnd) }
+    fn write(hwnd: u64, text: str) -> bool { clipboard_write(hwnd,text) }
+}
+
+priv fn clipboard_read(hwnd: u64) -> str needs { Win } {
+    if Win.open_clip(hwnd) == 0 { return "" }
+    defer { let _ = Win.close_clip() }
+    let h = Win.get_clip(13)
+    if h == 0 { return "" }
+    let size = Win.size(h)/2
+    if size < 2 || size > 1048576 { return "" }
+    let p = Win.lock(h)
+    if p == 0 { return "" }
+    let buf = Vec.filled<u16>(size,0)
+    let _ = Win.copy_in(mut buf, p, size.to_i32())
+    let _ = Win.unlock(h)
+    std.sys.utf16_slice_to_utf8(buf) ?? ""
+}
+
+priv fn clipboard_write(hwnd: u64, text: str) -> bool needs { Win } {
+    if text.is_empty() || Win.open_clip(hwnd) == 0 { return false }
+    defer { let _ = Win.close_clip() }
+    let data = std.sys.utf8_to_utf16_nul(text)
+    let h = Win.alloc(0x42, data.len()*2)
+    if h == 0 { return false }
+    let p = Win.lock(h)
+    if p == 0 { let _ = Win.free(h); return false }
+    let copied = Win.copy_out(p,data)
+    let _ = Win.unlock(h)
+    if copied == 0 || Win.empty_clip() == 0 || Win.set_clip(13,h) == 0 {
+        let _ = Win.free(h)
+        return false
+    }
+    true
+}
+
+priv fn register_window(instance: u64, class_name: [u16]) -> bool needs { Win } {
+    let dll = std.sys.utf8_to_utf16_nul("user32.dll")
+    let user32 = Win.module(.Some(dll.view_of()))
+    if user32 == 0 { return false }
+    let .Some(proc) = Win.proc_address(user32,c"DefWindowProcW") else { return false }
+    // RegisterClassW copies the name. Keep its NUL-terminated UTF-16 buffer
+    // at a stable address until registration returns.
+    let ptr = Win.alloc(0,class_name.len()*2)
+    if ptr == 0 { return false }
+    defer { let _ = Win.free(ptr) }
+    if Win.copy_out(ptr,class_name) == 0 { return false }
+    // Blood emits the executable's icon group as resource 1. Windows owns this shared class icon.
+    let icon = Win.image(instance,1,1,0,0,0x8040) // IMAGE_ICON, LR_SHARED | LR_DEFAULTSIZE
+    let cls = WindowClass { proc:proc.raw, instance, icon, cursor:Win.cursor(0,32512), name:ptr }
+    Win.register(cls) != 0 || Win.last_error() == 1410 // ERROR_CLASS_ALREADY_EXISTS
+}
+
+// Use separate, size-specific images for the title bar and the task switcher.
+// LR_SHARED could return a cached image of the wrong size.
+priv fn window_icon(hwnd: u64, small: bool) -> u64 needs { Win } {
+    let dpi = Win.dpi(hwnd)
+    let index: i32 = if small { 49 } else { 11 } // SM_CXSMICON, SM_CXICON
+    let icon = Win.image(Win.module(.None),1,1,Win.metric(index,dpi),Win.metric(index+1,dpi),0)
+    if icon != 0 { let _ = Win.send(hwnd,0x80,if small { 0 } else { 1 },icon) } // WM_SETICON
+    icon
+}
+
+priv fn create_window(name: str, hidden: bool) -> u64 needs { Win } {
+    let instance = Win.module(.None)
+    let class_name = std.sys.utf8_to_utf16_nul("BloodmuxWindow")
+    if instance == 0 || !register_window(instance,class_name) { return 0 }
+    let hwnd = Win.create(0, class_name, std.sys.utf8_to_utf16_nul("$name  ·  Bloodmux"),
+        0x00CF0000, 90, 70, 1180, 750, 0, 0, instance, 0) // WS_OVERLAPPEDWINDOW
+    if hwnd != 0 {
+        let value: i32 = 1
+        let _ = Win.dark(hwnd,20,mut value,4)
+        if !hidden { let _ = Win.show(hwnd,5); let _ = Win.focus(hwnd) }
+    }
+    hwnd
+}
+
+priv fn browse_url(hwnd: u64, url: str) -> bool needs { Win } {
+    Win.browse(hwnd,std.sys.utf8_to_utf16_nul("open"),std.sys.utf8_to_utf16_nul(url),0,0,1) > 32
+}
+
+priv fn show_host(hwnd: u64) needs { Win } {
+    let _ = Win.show(hwnd,9)
+    let _ = Win.foreground(hwnd)
+    let _ = Win.focus(hwnd)
+}
+
+priv fn hide_host(hwnd: u64) needs { Win } { let _ = Win.show(hwnd,0) }
+
+priv fn close_host(hwnd: u64, fonts: Fonts) needs { Win } {
+    if Win.alive(hwnd) != 0 { let _ = Win.destroy(hwnd) }
+    for f in [fonts.regular, fonts.bold, fonts.label, fonts.heading] { let _ = Win.delete(f) }
+}
+
+priv fn pointer_key(vk: i32) -> bool needs { Win } { Win.key(vk) < 0 }
+priv fn capture_pointer(hwnd: u64) needs { Win } { let _ = Win.capture(hwnd) }
+priv fn release_pointer() needs { Win } { let _ = Win.release() }
+priv fn pointer_cursor(id: u64) needs { Win } { let _ = Win.set_cursor(Win.cursor(0,id)) }
+
+priv fn signed_word(raw: u64) -> i32 {
+    let n = (raw & 65535).to_i32()
+    if n >= 32768 { n-65536 } else { n }
+}
+
+pub fn App.event(mut a: App, m: Message) needs { Win, Clipboard, pty.PtySys, std.os.Libc } {
+    let x = signed_word(m.lp)
+    let y = signed_word(m.lp >> 16)
+    match m.code {
+        0x12 | 0x10 => a.quit = true
+        0x0F => { let _ = Win.validate(a.hwnd,0); a.dirty = true }
+        0x100 | 0x104 => {
+            let mods = vt.KeyMods { shift:Win.key(16) < 0,ctrl:Win.key(17) < 0,alt:Win.key(18) < 0 }
+            if !a.key_down(m,mods,mods.alt && Win.key(165) < 0) { let _ = Win.translate(m) }
+        }
+        0x102 => a.typed((m.wp & 65535).to_u16())
+        0x200 => a.motion(x,y)
+        0x201 => a.down(x,y)
+        0x203 => a.double_click(x,y)
+        0x202 => a.up(x,y)
+        0x215 => { if (a.drag is .Search) || (a.drag is .Field) || (a.drag is .Select(_)) { a.drag = .None; a.dirty = true } }
+        0x204 => a.right_click(x,y,(m.wp & 4) != 0)
+        0x205 => ()
+        0x20A => {
+            let delta = signed_word(m.wp >> 16)
+            a.scroll_wheel(delta)
+        }
+        _ => { let _ = Win.dispatch(m) }
+    }
+}

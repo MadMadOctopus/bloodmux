@@ -1,0 +1,200 @@
+namespace bloodmux
+
+priv const MARKDOWN_BYTES: u64 = 262144
+priv const PREVIEW_POLL_NS: u64 = 500000000
+priv const PREVIEW_ERROR: str = "File unavailable · showing last version"
+
+// Follow the stable pane ID across workspace moves.
+pub struct Preview {
+    pane: u64
+    line: u64 = 0
+    path: str
+    markdown: bool
+    source: str
+    stamp: std.sys.Stat
+    width: u64
+    next_poll: u64
+    unavailable: bool = false
+}
+
+// md sanitizes input. Only forward numeric SGR styles from its output,
+// blocking cursor commands, clipboard writes and window controls too.
+priv fn preview_text(source: str, width: u64) -> str {
+    viewer_text(source,width,true)
+}
+
+priv fn viewer_text(source: str, width: u64, markdown: bool) -> str {
+    let styled = if markdown { md.to_ansi(source,width) } else { source.clone() }
+    let out = "\x1b[?25l"
+    let style = ""
+    for c in styled.chars() {
+        let cp: u32 = c
+        if cp == 27 {
+            // Literal files must never supply terminal formatting, even SGR.
+            if markdown { style = "\x1b" } else { out.push("␛") }
+            continue
+        }
+        if !style.is_empty() {
+            if style.len() == 1 && cp == 91 { style.push("["); continue }
+            if style.len() >= 2 {
+                if cp == 109 { out.push(style); out.push("m"); style.clear(); continue }
+                if style.len() < 48 && (cp == 59 || (cp >= 48 && cp <= 57)) {
+                    std.text.push_char(mut style,c)
+                    continue
+                }
+            }
+            style.clear()
+        }
+        if cp == 10 { out.push("\r\n"); continue }
+        if cp == 9 { out.push("    "); continue }
+        if cp < 32 || (cp >= 127 && cp <= 159) || (cp >= 0x2028 && cp <= 0x202e)
+            || (cp >= 0x2066 && cp <= 0x2069) { continue }
+        std.text.push_char(mut out,c)
+    }
+    out.push("\x1b[0m")
+    out
+}
+
+priv fn preview_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,MARKDOWN_BYTES) ?? return .None
+    let text = bytes.to_str() ?? return .None
+    if text.contains("\x00") { return .None }
+    if text.starts_with("\u{feff}") { return .Some(text[3..text.len()].clone()) }
+    .Some(text)
+}
+
+priv fn update_preview(mut pane: Session, source: str, markdown: bool) {
+    let top = pane.term.scrollback_len()-pane.term.viewport_offset()
+    let text = viewer_text(source,pane.term.cols(),markdown)
+    pane.term.reset()
+    pane.term.feed_str(text)
+    pane.term.scroll(.Top)
+    if top > 0 { pane.term.scroll(.Delta(-top.to_i64())) }
+}
+
+priv fn source_offset(source: str, line: u64) -> Option<u64> {
+    let offset: u64 = 0
+    if line > 1 {
+        for _ in 1..line {
+            let pos = source.find_from("\n",offset) ?? return .None
+            offset = pos+1
+        }
+    }
+    if line > 0 && offset >= source.len() { return .None }
+    .Some(offset)
+}
+
+// Render both halves so the line anchor can be measured in terminal rows,
+// even when preceding Markdown headings and paragraphs have wrapped.
+priv fn preview_at(mut pane: Session, source: str, line: u64, offset: u64, markdown: bool) {
+    if line == 0 { update_preview(mut pane,source,markdown); return }
+    pane.term.reset()
+    if offset > 0 {
+        let prefix = viewer_text(source[0..offset],pane.term.cols(),markdown)
+        pane.term.feed_str(prefix)
+        if pane.term.cursor().col > 0 { pane.term.feed_str("\r\n") }
+    }
+    let anchor = pane.term.scrollback_len()+pane.term.cursor().row
+    pane.term.feed_str("\x1b[36m── Line $line ──\x1b[0m\r\n")
+    let tail = viewer_text(source[offset..source.len()],pane.term.cols(),markdown)
+    pane.term.feed_str(tail)
+    pane.term.scroll(.Bottom)
+    let distance = pane.term.scrollback_len().saturating_sub(anchor)
+    pane.term.scroll(.Delta(distance.to_i64()))
+}
+
+pub fn App.open_markdown(mut a: App, j: u64, id: u64, reference: str, options: SplitOptions) -> str
+    needs { std.sys.Fs, pty.PtySys } {
+    if j >= a.windows.len() || a.windows[j].index(id) >= a.windows[j].panes.len() { return "!No such pane" }
+    let (path,line) = file_ref(reference) ?? return "!Use a local file and an optional positive line number"
+    let info = std.sys.Fs.lstat(path) ?? return "!File not found"
+    if info.kind != .File { return "!Preview requires a regular file" }
+    if info.len > MARKDOWN_BYTES { return "!Preview is limited to 256 KiB" }
+    let .Some(source) = preview_file(path) else { return "!Cannot preview binary or invalid UTF-8 data" }
+    let .Some(offset) = source_offset(source,line) else { return "!Line number out of range" }
+    let n = a.windows[j].panes.len()
+    a.split_at(j,id,.Empty,options)
+    if a.windows[j].panes.len() == n { return "!Cannot split pane for preview" }
+    let pane = a.windows[j].panes[n].id
+    let title = std.path.file_name_in(std.path.host_flavor(),path) ?? "Preview"
+    a.windows[j].panes[n].title = title[0..title.floor_char_boundary(std.num.min(title.len(),96))].clone()
+    preview_at(mut a.windows[j].panes[n],source,line,offset,markdown_path(path))
+    a.previews.push(Preview { pane,line,path:path.clone(),source,markdown:markdown_path(path),stamp:info,
+        width:a.windows[j].panes[n].term.cols(),next_poll:std.perf.now_ns()+PREVIEW_POLL_NS })
+    a.changed(j)
+    "+"
+}
+
+pub fn App.refresh_markdown(mut a: App) needs { std.sys.Fs } {
+    if a.previews.is_empty() { return }
+    let now = std.perf.now_ns()
+    let k = a.previews.len()
+    while k > 0 {
+        k -= 1
+        if now < a.previews[k].next_poll { continue }
+        let .Some((j,i)) = a.locate(a.previews[k].pane) else {
+            let _ = a.previews.remove(k) ?? return
+            continue
+        }
+        a.previews[k].next_poll = now+PREVIEW_POLL_NS
+        let width = a.windows[j].panes[i].term.cols()
+        let path = a.previews[k].path
+        if (try std.sys.Fs.lstat(path)) is .Ok(info) {
+            if !a.previews[k].unavailable && info == a.previews[k].stamp && width == a.previews[k].width { continue }
+            if info.kind == .File && info.len <= MARKDOWN_BYTES {
+                let line = a.previews[k].line
+                if preview_file(path) is .Some(source) && source_offset(source,line) is .Some(offset) {
+                    preview_at(mut a.windows[j].panes[i],source,line,offset,a.previews[k].markdown)
+                    a.previews[k].source = source
+                    a.previews[k].stamp = info
+                    a.previews[k].width = width
+                    a.previews[k].unavailable = false
+                    if a.status == PREVIEW_ERROR { a.status = "" }
+                    a.changed(j)
+                    continue
+                }
+            }
+        }
+        // Editors may delete and replace files when saving. Keep the
+        // previous frame until a readable version becomes available.
+        if !a.previews[k].unavailable {
+            a.previews[k].unavailable = true
+            if j == a.active { a.status = PREVIEW_ERROR; a.dirty = true }
+        }
+    }
+}
+
+pub fn Session.insert_view_command(mut p: Session) needs { pty.PtySys, std.os.Libc } {
+    if !p.done && !p.job && p.profile != .Empty { p.paste("bloodmux markdown -h ",false) }
+}
+
+pub fn App.viewer_shortcut(mut a: App) needs { pty.PtySys, std.os.Libc } {
+    let j = a.active
+    let i = a.current()
+    let id = a.windows[j].panes[i].id
+    for k in 0..a.previews.len() {
+        if a.previews[k].pane != id { continue }
+        let line = a.previews[k].line
+        let offset = source_offset(a.previews[k].source,line) ?? return
+        let markdown = !a.previews[k].markdown
+        a.previews[k].markdown = markdown
+        preview_at(mut a.windows[j].panes[i],a.previews[k].source,line,offset,markdown)
+        a.dirty = true
+        return
+    }
+    if a.windows[j].panes[i].profile == .Empty || a.windows[j].panes[i].job || a.windows[j].panes[i].done {
+        a.menu(.PreviewFile)
+        return
+    }
+    a.windows[j].panes[i].insert_view_command()
+}
+
+priv fn preview_hint(a: App, id: u64) -> str {
+    for p in a.previews {
+        if p.pane == id {
+            if p.markdown { return "Markdown    ·    Ctrl+Shift+M  Show plain text" }
+            return "Plain text    ·    Ctrl+Shift+M  Render Markdown"
+        }
+    }
+    ""
+}

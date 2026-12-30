@@ -1,0 +1,69 @@
+namespace bloodmux
+
+@derive(std.Json)
+priv struct PaneInfo {
+    session_name: str
+    window_name: str
+    window_index: u64
+    window_id: str
+    pane_id: str
+    pane_index: u64
+    pane_title: str
+    pane_current_path: str
+    profile: str
+    state: str
+    agent_state: str
+    job: bool
+    exit_code: i32
+    active: bool
+    visible: bool
+    floating: bool
+    grouped: bool
+    columns: u64
+    rows: u64
+    history_size: u64
+}
+
+@derive(std.Json)
+priv struct WindowInfo {
+    session_name: str
+    window_name: str
+    window_id: str
+    window_index: u64
+    pane_count: u64
+    focus: str
+    active: bool
+    activity: bool
+    zoomed: bool
+}
+
+pub fn App.windows_json(a: App) -> str {
+    let list: Vec<WindowInfo> = []
+    for j in 0..a.windows.len() {
+        let w = a.windows[j]
+        list.push(WindowInfo { session_name:a.name.clone(),window_name:w.name.clone(),
+            window_id:"@${w.id}",window_index:w.number,pane_count:w.panes.len(),
+            focus:"%${w.layout.focus-1}",active:j == a.active,activity:w.activity,zoomed:w.layout.zoom })
+    }
+    "+${std.json.encode(list)}\n"
+}
+
+priv fn panes_json(a: App, j: u64, all: bool, jobs: bool) -> str {
+    let list: Vec<PaneInfo> = []
+    for k in 0..a.windows.len() {
+        if !all && j != k { continue }
+        let w = a.windows[k]
+        for i in 0..w.panes.len() {
+            let p = w.panes[i]
+            if jobs && !p.job && p.agent_state.is_empty() { continue }
+            list.push(PaneInfo { session_name:a.name.clone(),window_name:w.name.clone(),
+                window_index:w.number,window_id:"@${w.id}",pane_id:"%${p.id-1}",
+                pane_index:i,pane_title:p.caption(),pane_current_path:pane_path(p,a.launch_dir),
+                profile:p.profile.name(),state:p.state(),agent_state:p.agent_state.clone(),job:p.job,exit_code:p.exit_code,
+                active:p.id == w.layout.focus,visible:!a.hidden && k == a.active && w.layout.area(p.id).w > 0,
+                floating:w.layout.is_float(p.id),grouped:w.layout.grouped(p.id),
+                columns:p.term.cols(),rows:p.term.rows(),history_size:p.term.scrollback_len() })
+        }
+    }
+    "+${std.json.encode(list)}\n"
+}

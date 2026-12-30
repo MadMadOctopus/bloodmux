@@ -1,0 +1,17 @@
+# Bloodmux. Save a working copy and load it with bloodmux source-file PATH.
+# Saving edits to the file reloads this session. Ctrl+B is the default prefix.
+set-option -g @accent '#78dcca'
+set-option -g @resize-step 4
+set-option -g @show-hints on
+set-option -g focus-follows-mouse off
+
+bind-key -n M-h select-pane -L
+bind-key -n M-l select-pane -R
+bind-key -n M-k select-pane -U
+bind-key -n M-j show-jobs
+bind-key f find
+bind-key t new-tab
+bind-key s save-session
+
+set-hook -g job-exited 'display-message Job #{hook_pane} exited with status #{hook_status}'
+set-hook -g agent-waiting 'display-message Review requested in #{hook_pane}'

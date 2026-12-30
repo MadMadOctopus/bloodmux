@@ -1,0 +1,7 @@
+{
+  "name": "Bloodmux",
+  "launch": ["new-session", "-s", "{session}", "powershell"],
+  "split": ["split-window", "-d", "-h", "-t", "{session}:0.0", "powershell"],
+  "send": ["send-keys", "-t", "{session}:0.{pane}", "{text}", "Enter"],
+  "stop": ["kill-session", "-t", "{session}"]
+}

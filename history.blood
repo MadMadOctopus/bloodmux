@@ -1,0 +1,140 @@
+namespace bloodmux
+
+// tmux numbers row zero at the top of the live screen. History is negative.
+priv fn history_line(text: str, sb: u64, rows: u64, start: bool) -> Option<u64> {
+    let bottom = sb+rows-1
+    if text.is_empty() { return .Some(if start { sb } else { bottom }) }
+    if text == "-" { return .Some(if start { 0 } else { bottom }) }
+    if text.starts_with("-") {
+        let n = std.num.parse_u64(text[1..text.len()]) ?? return .None
+        return .Some(sb.saturating_sub(n))
+    }
+    let n = std.num.parse_u64(text) ?? return .None
+    .Some(sb+std.num.min(rows-1,n))
+}
+
+priv fn capture_rows(mut term: vt.Terminal, start: str, end: str, join: bool) -> Option<str> {
+    let sb = term.scrollback_len()
+    let rows = term.rows()
+    let .Some(one) = history_line(start,sb,rows,true) else { return .None }
+    let .Some(two) = history_line(end,sb,rows,false) else { return .None }
+    let first = std.num.min(one,two)
+    let last = std.num.max(one,two)
+    if join && last == sb+rows-1 && first <= sb { return .Some(term.format_plain(sb-first)) }
+    let offset = term.viewport_offset()
+    if offset != 0 { term.scroll(.Bottom) }
+    let result = ""
+    let wrapped = false
+    for row in first..=last {
+        if row > first && !(join && wrapped) { result.push("\n") }
+        if row < sb {
+            result.push(term.scrollback_row_text(row))
+            wrapped = join && term.primary.row_meta(row).is_wrapped()
+        } else {
+            result.push(term.row_text(row-sb))
+            wrapped = join && term.row_wrapped(row-sb)
+        }
+    }
+    if offset != 0 { term.scroll(.Delta(offset.to_i64())) }
+    .Some(result)
+}
+
+pub fn App.find_text(mut a: App, step: i32) {
+    let j = a.active
+    let i = a.current()
+    let query = a.draft.clone()
+    a.dirty = true
+    a.windows[j].panes[i].term.clear_selection()
+    if query.is_empty() { a.find_count = 0; return }
+    let matches = if a.windows[j].panes[i].term.modes.screen is .Alternate {
+        vt.search_find_all_icase(a.windows[j].panes[i].term.alt,query)
+    } else { vt.search_find_all_icase(a.windows[j].panes[i].term.primary,query) }
+    let n = matches.len()
+    a.find_count = n
+    if n == 0 { return }
+    if step == 0 { a.choice = n-1 }
+    else if step < 0 { a.choice = (a.choice+n-1)%n }
+    else { a.choice = (a.choice+1)%n }
+    let m = matches[a.choice]
+    let sb = a.windows[j].panes[i].term.scrollback_len()
+    let rows = a.windows[j].panes[i].term.rows()
+    let off = sb.saturating_sub(m.abs_row.saturating_sub(rows/2))
+    a.windows[j].panes[i].term.scroll(.Bottom)
+    a.windows[j].panes[i].term.scroll(.Delta(off.to_i64()))
+    a.windows[j].panes[i].term.set_selection(vt.Selection {
+        anchor:vt.AbsPoint.new(m.abs_row,m.start_col),
+        focus:vt.AbsPoint.new(m.abs_row,m.end_col.saturating_sub(1)),kind:.Char
+    })
+}
+
+// Dock in the searched tile's header. This keeps the terminal's cell grid,
+// history offsets and selected match unchanged while the bar is open.
+priv fn find_dock(a: App) -> Rect {
+    let l = a.windows[a.active].layout
+    let area = l.area(l.focus)
+    let header = l.content(l.focus).y-area.y
+    let width = std.num.min(570,std.num.max(0,area.w-8))
+    Rect { x:area.x+area.w-width-4,y:area.y+3,w:width,h:std.num.max(0,std.num.min(header,area.h)-6) }
+}
+
+priv fn find_box(a: App) -> Rect {
+    let r = find_dock(a)
+    let .Some(p) = a.find_position else { return r }
+    Rect { x:std.num.clamp(p.x,0,std.num.max(0,a.w-r.w)),y:std.num.clamp(p.y,0,std.num.max(0,a.h-r.h)),..r }
+}
+
+priv fn find_grip(r: Rect) -> Rect {
+    Rect { x:r.x,y:r.y,w:if r.w < 150 { 14 } else { 22 },h:r.h }
+}
+
+priv fn find_count_text(a: App) -> str {
+    if a.find_count == 0 { "0 results" } else { "${a.choice+1} / ${a.find_count}" }
+}
+
+priv fn find_count_width(r: Rect) -> i32 {
+    if r.w < 285 { 0 } else if r.w < 390 { 74 } else { 103 }
+}
+
+priv fn paint_find(mut dc: Canvas, a: App) needs { Win, Direct, std.Unsafe } {
+    let r = find_box(a)
+    if r.w < 35 || r.h < 20 { return }
+    let f = dc.fonts
+    let grip = find_grip(r)
+    let buttons = dialog_buttons(.Find,r)
+    let count_w = find_count_width(r)
+    let end = buttons[0].1.x-count_w-4
+    let field = field_box(a)
+    let mid = r.y+r.h/2
+    clip_to(dc,r)
+    card(dc,r,if a.drag is .Search { a.prefs.accent } else { 0x40565b },8)
+    card(dc,r.inset(1),0x202931,7)
+    let hot = grip.has(a.mx,a.my) || (a.drag is .Search)
+    for i in 0..3 {
+        let y = mid-6+i.to_i32()*5
+        for x in [r.x+grip.w/2-3,r.x+grip.w/2+2] {
+            fill(dc,Rect { x,y,w:2,h:2 },if hot { MINT } else { DIM })
+        }
+    }
+    paint_field(mut dc,a,if field.w < 125 { "Find" } else { "Find in pane…" })
+    if count_w > 0 {
+        let count = find_count_text(a)
+        let size = text_extent(mut dc,f.label,count)
+        clip_to(dc,Rect { x:end+2,y:r.y,w:count_w,h:r.h })
+        label(mut dc,f.label,end+std.num.max(2,(count_w-size.w)/2),mid-9,if a.find_count == 0 { DIM } else { MINT },count)
+        pop_clip(dc)
+    }
+    for (button,area) in buttons { paint_button(mut dc,a,button,area) }
+    pop_clip(dc)
+}
+
+test "capture physical history rows and preserve the current viewport" {
+    let t = vt.Terminal.new(3,16)
+    t.feed_str("alpha\r\nbeta\r\ngamma\r\ndelta\r\nepsilon")
+    t.scroll(.Top)
+    let offset = t.viewport_offset()
+    assert capture_rows(mut t,"-","-1",false) == .Some("alpha\nbeta")
+    assert capture_rows(mut t,"-1","1",false) == .Some("beta\ngamma\ndelta")
+    assert capture_rows(mut t,"0","-",false) == .Some("gamma\ndelta\nepsilon")
+    assert t.viewport_offset() == offset
+    assert capture_rows(mut t,"x","",false).is_none()
+}

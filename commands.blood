@@ -1,0 +1,504 @@
+namespace bloodmux
+
+pub struct Command {
+    verb: str
+    flags: str = ""
+    session: str
+    window: str = ""
+    pane: str = ""
+    target: str = ""
+    source: str = ""
+    title: str = ""
+    format: str = ""
+    reader: str = ""
+    timeout: str = ""
+    cwd: str = ""
+    start: str = ""
+    end: str = ""
+    words: Vec<str> = []
+    bad: str = ""
+}
+
+priv fn command_name(verb: str) -> str {
+    match verb {
+        "view" => "markdown"
+        "neww" => "new-window"
+        "lsw" => "list-windows"
+        "selectw" => "select-window"
+        "renamew" => "rename-window"
+        "killw" => "kill-window"
+        "next" => "next-window"
+        "prev" => "previous-window"
+        "last" => "last-window"
+        "movep" | "joinp" | "join-pane" => "move-pane"
+        "lsp" => "list-panes"
+        "selectp" => "select-pane"
+        "resizep" => "resize-pane"
+        "swapp" => "swap-pane"
+        "capturep" => "capture-pane"
+        "splitw" => "split-window"
+        "run" => "run-shell"
+        "bind" => "bind-key"
+        "unbind" => "unbind-key"
+        "set" => "set-option"
+        "source" => "source-file"
+        _ => verb.clone()
+    }
+}
+
+priv fn window_command(verb: str) -> bool {
+    match verb {
+        "select-window" | "rename-window" | "kill-window" | "new-window" | "save-template" | "list-panes" => true
+        _ => false
+    }
+}
+
+priv fn session_command(verb: str) -> bool {
+    match verb {
+        "attach-session" | "attach" | "a" | "has-session" | "has" | "kill-session"
+        | "scratchpad" | "load-template" | "list-templates" | "job-history" | "version" | "save-session" | "restore-session" | "list-jobs" | "events" | "subscribe" | "run-shell"
+        | "list-windows" | "next-window" | "previous-window" | "last-window" => true
+        _ => false
+    }
+}
+
+priv fn number_key(key: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(key)
+    n
+}
+
+// The client routes to a session. The live host resolves IDs within it.
+// Bare numbers select panes for send-keys and windows for selectw.
+priv fn parse_target(mut c: Command) {
+    if c.target.is_empty() { return }
+    let full = c.target.split(":")
+    if full.len() > 2 { c.bad = "invalid target"; return }
+    if full.len() == 2 && !full[0].is_empty() { c.session = full[0].clone() }
+    let rest = full[full.len()-1]
+    if full.len() == 1 && (session_command(c.verb) || (c.verb == "list-panes" && c.flags.contains("s"))) {
+        c.session = rest.clone()
+        return
+    }
+    let pair = rest.split(".")
+    if pair.len() > 2 { c.bad = "invalid pane target"; return }
+    if pair.len() == 2 {
+        c.window = pair[0].clone()
+        c.pane = pair[1].clone()
+    } else if rest.starts_with("%") || (full.len() == 1 && !window_command(c.verb) && number_key(rest).is_some()) {
+        c.pane = rest.clone()
+    } else {
+        c.window = rest.clone()
+    }
+}
+
+priv fn parse_cmd(args: Vec<str>, fallback: str) -> Command {
+    let verb = command_name(args.get_cloned(0) ?? "new-session")
+    let c = Command { verb:verb.clone(), session:fallback.clone() }
+    let allowed = match verb {
+        "new-window" => "dEPS"
+        "select-window" => "lnpT"
+        "move-pane" => "dhv"
+        "rename-window" => "n"
+        "list-panes" => "sJ"
+        "list-windows" => "J"
+        "version" | "next-window" | "previous-window" | "last-window" | "kill-window" => ""
+        _ => "*"
+    }
+    let i: u64 = 1
+    while i < args.len() {
+        let x = args[i]
+        if x == "--" { i += 1; break }
+        if !x.starts_with("-") || x.len() < 2 { break }
+        let at: u64 = 1
+        while at < x.len() {
+            if x.byte(at) > 127 { c.bad = "invalid option"; return c }
+            let opt = x[at..at+1]
+            at += 1
+            let spawn = verb == "new-window" || verb == "new-session" || verb == "new" || verb == "host" || verb == "run-shell"
+            let named = (opt == "n" && (spawn || verb == "load-template")) || (opt == "T" && verb == "select-pane")
+            let directory = opt == "c" && (spawn || verb == "new-tab" || verb == "split-window")
+            let range = verb == "capture-pane" && (opt == "S" || opt == "E")
+            let source = opt == "s" && (verb == "move-pane" || allowed == "*")
+            let format = opt == "F" && (verb == "list-windows" || verb == "list-panes" || verb == "new-window" || allowed == "*")
+            let reader = verb == "job-log" && opt == "r"
+            let timeout = verb == "wait-job" && opt == "T"
+            if reader || timeout || opt == "t" || format || named || source || range || directory {
+                let val = ""
+                if at < x.len() { val = x[at..x.len()].clone() }
+                else {
+                    i += 1
+                    if i == args.len() { c.bad = "missing argument for -$opt"; return c }
+                    val = args[i].clone()
+                }
+                if val.is_empty() && opt != "F" && (opt != "T" || timeout) { c.bad = "empty argument for -$opt"; return c }
+                if opt == "t" { c.target = val }
+                else if reader { c.reader = val }
+                else if timeout { c.timeout = val }
+                else if opt == "F" { c.format = val }
+                else if named { c.title = val; if opt == "T" { c.flags.push("T") } }
+                else if directory { c.cwd = val }
+                else if range && opt == "S" { c.start = val }
+                else if range { c.end = val }
+                else if verb == "move-pane" || verb == "swap-pane" || verb == "group-pane" { c.source = val }
+                else { c.session = val }
+                break
+            }
+            if allowed != "*" && !allowed.contains(opt) { c.bad = "unsupported option -$opt for $verb"; return c }
+            c.flags.push(opt)
+        }
+        i += 1
+    }
+    if i < args.len() { c.words = args.slice(i,args.len()) }
+    if allowed != "*" && verb != "rename-window" && verb != "new-window" && !c.words.is_empty() {
+        c.bad = "unexpected argument for $verb"
+        return c
+    }
+    parse_target(mut c)
+    if !c.source.is_empty() && c.source.contains(":") && !c.target.contains(":") {
+        let session = c.source.split(":")[0].clone()
+        if !session.is_empty() { c.session = session }
+    }
+    c
+}
+
+priv fn send_bytes(words: Vec<str>, literal: bool) -> str {
+    let result = ""
+    for w in words {
+        if literal { result.push(w); continue }
+        if w.len() == 3 && w.starts_with("C-") {
+            let c = w.byte(2)
+            if c >= 65 && c <= 122 {
+                result.push(std.text.from_utf8([c & 31]) ?? "")
+                continue
+            }
+        }
+        match w {
+            "Enter" | "Return" => result.push("\r")
+            "Tab" => result.push("\t")
+            "BSpace" => result.push("\x7f")
+            "Escape" => result.push("\x1b")
+            "Space" => result.push(" ")
+            "Up" => result.push("\x1b[A")
+            "Down" => result.push("\x1b[B")
+            "Left" => result.push("\x1b[D")
+            "Right" => result.push("\x1b[C")
+            "Home" => result.push("\x1b[H")
+            "End" => result.push("\x1b[F")
+            "DC" => result.push("\x1b[3~")
+            _ => result.push(w)
+        }
+    }
+    result
+}
+
+pub fn App.window_at(a: App, key: str) -> Option<u64> {
+    if key.is_empty() { return .Some(a.active) }
+    if key == "!" { return .Some(a.last()) }
+    if key == "+" || key == "-" { return .Some(a.step(key == "-")) }
+    if key.starts_with("=") { return a.named(key[1..key.len()]) }
+    if key.starts_with("@") {
+        let id = std.num.parse_u64(key[1..key.len()]) ?? return .None
+        for j in 0..a.windows.len() { if a.windows[j].id == id { return .Some(j) } }
+        return .None
+    }
+    if number_key(key) is .Some(n) { return a.slot(n) }
+    a.named(key)
+}
+
+pub fn App.target_pane(a: App, c: Command) -> Option<(u64,u64)> {
+    if c.pane.starts_with("%") {
+        let id = std.num.parse_u64(c.pane[1..c.pane.len()]) ?? return .None
+        if id >= a.next_id { return .None }
+        let .Some((j,i)) = a.locate(id+1) else { return .None }
+        if !c.window.is_empty() && a.window_at(c.window) != .Some(j) { return .None }
+        return .Some((j,i))
+    }
+    let .Some(j) = a.window_at(c.window) else { return .None }
+    let i = if c.pane.is_empty() { a.windows[j].current() } else { std.num.parse_u64(c.pane) ?? return .None }
+    if i >= a.windows[j].panes.len() { return .None }
+    .Some((j,i))
+}
+
+pub fn App.expand(a: App, j: u64, i: u64, fmt: str) -> str {
+    let w = a.windows[j]
+    let p = w.panes[i]
+    fmt.replace("#{version}",VERSION).replace("#{renderer}",a.renderer).replace("#{session_name}",a.name).replace("#{session_windows}","${a.windows.len()}")
+        .replace("#{window_index}","${w.number}").replace("#{window_id}","@${w.id}")
+        .replace("#{window_active}",if j == a.active { "1" } else { "0" })
+        .replace("#{window_panes}","${w.panes.len()}").replace("#{window_zoomed_flag}",if w.layout.zoom { "1" } else { "0" })
+        .replace("#{pane_index}","$i").replace("#{pane_id}","%${p.id-1}")
+        .replace("#{pane_active}", if p.id == w.layout.focus { "1" } else { "0" })
+        .replace("#{pane_width}","${p.term.cols()}").replace("#{pane_height}","${p.term.rows()}")
+        .replace("#{pane_dead}",if p.done { "1" } else { "0" })
+        .replace("#{pane_dead_status}",if p.exit_code < 0 { "" } else { "${p.exit_code}" })
+        .replace("#{pane_current_command}",p.profile.name())
+        .replace("#{pane_floating}",if w.layout.is_float(p.id) { "1" } else { "0" })
+        .replace("#{pane_status}",p.state()).replace("#{agent_state}",p.agent_state).replace("#{history_size}","${p.term.scrollback_len()}")
+        .replace("#{pane_current_path}",pane_path(p,a.launch_dir))
+        .replace("#{pane_title}",p.caption()).replace("#{window_name}",w.name)
+}
+
+priv fn App.list_windows(a: App, fmt: str) -> str {
+    let out = "+"
+    let previous = a.last()
+    for j in 0..a.windows.len() {
+        let w = a.windows[j]
+        if !fmt.is_empty() { out.push(a.expand(j,w.current(),fmt)) }
+        else {
+            let mark = if j == a.active { "*" } else if j == previous && w.visited > 0 { "-" } else { "" }
+            let unit = if w.panes.len() == 1 { "pane" } else { "panes" }
+            out.push("${w.number}: ${w.name}$mark (${w.panes.len()} $unit) @${w.id}")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn App.list_panes(a: App, j: u64, fmt: str, all: bool) -> str {
+    let out = "+"
+    for k in 0..a.windows.len() {
+        if !all && j != k { continue }
+        let w = a.windows[k]
+        for i in 0..w.panes.len() {
+            if !fmt.is_empty() { out.push(a.expand(k,i,fmt)) }
+            else {
+                let p = w.panes[i]
+                let active = if p.id == w.layout.focus { " (active)" } else { "" }
+                out.push("${a.name}:${w.number}.$i  %${p.id-1}  ${p.profile.name()}  ${p.term.cols()}x${p.term.rows()}$active")
+            }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn App.new_window(mut a: App, c: Command) -> str needs { pty.PtySys } {
+    if !c.pane.is_empty() || c.words.len() > 1 { return "!use new-window [-t session:index] [profile]" }
+    let detached = c.flags.contains("d")
+    let j = a.windows.len()
+    if c.flags.contains("S") {
+        if !c.window.is_empty() { j = a.window_at(c.window) ?? j }
+        if j == a.windows.len() && !c.title.is_empty() { j = a.named(c.title) ?? j }
+    }
+    if j == a.windows.len() {
+        let number = if c.window.is_empty() { a.free_slot() } else { std.num.parse_u64(c.window) ?? return "!expected a window index" }
+        let profile = if c.flags.contains("E") { Profile.Empty } else {
+            shell_profile(c.words.get_cloned(0) ?? "") ?? return "!unknown profile"
+        }
+        let .Some(k) = a.create_in(number,c.title,profile,detached,c.cwd) else { return "!${a.status}" }
+        j = k
+    } else if !detached { a.activate(j) }
+    if !c.flags.contains("P") { return "+" }
+    let fmt = if c.format.is_empty() { "#{session_name}:#{window_index}" } else { c.format.clone() }
+    "+${a.expand(j,a.windows[j].current(),fmt)}\n"
+}
+
+priv fn App.relocate_pane(mut a: App, c: Command, j: u64, id: u64) -> str needs { pty.PtySys, std.os.Libc } {
+    let from = Command { verb:"move-pane",session:a.name.clone(),target:c.source.clone() }
+    parse_target(mut from)
+    if !from.bad.is_empty() || std.text.ascii_lower_str(from.session) != std.text.ascii_lower_str(a.name) {
+        return "!source and destination must be in this session"
+    }
+    let .Some((src,i)) = a.target_pane(from) else { return "!no such source pane" }
+    let err = a.move_pane(src,i,j,id,SplitOptions { across:c.flags.contains("h"),detached:c.flags.contains("d") })
+    if err.is_empty() { "+" } else { "!$err" }
+}
+
+pub fn App.execute(mut a: App, raw: str) -> str needs { Win, std.sys.Process, std.sys.Env, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let args = std.json.decode<Vec<str>>(raw) ?? return "!malformed command"
+    let c = parse_cmd(args,a.name)
+    if !c.bad.is_empty() { return "!${c.bad}" }
+    if a.mode == .Recover {
+        match c.verb {
+            "has" | "has-session" | "list-sessions" | "version" | "kill-session" => ()
+            "attach-session" | "attach" | "a" => {
+                show_host(a.hwnd)
+                return "+"
+            }
+            _ => return "!choose Recover or Fresh in the startup window first"
+        }
+    }
+    if c.target == c.window && std.text.ascii_lower_str(c.window) == std.text.ascii_lower_str(a.name)
+        && (!window_command(c.verb) || c.verb == "list-panes") && number_key(c.target).is_none() {
+        c.window.clear()
+    }
+    let first = c.words.get_cloned(0) ?? ""
+    if (c.verb == "set-option" || c.verb == "show-options") && c.flags.contains("p") {
+        let .Some((j,i)) = a.target_pane(c) else { return "!no such window or pane" }
+        if c.verb == "show-options" {
+            let state = a.windows[j].panes[i].agent_state
+            if !first.is_empty() && first != "@agent-state" { return "!unknown pane option" }
+            if c.flags.contains("v") { return "+$state\n" }
+            return "+@agent-state $state\n"
+        }
+        if first != "@agent-state" || c.words.len() != (if c.flags.contains("u") { 1 } else { 2 }) {
+            return "!use set-option -p [-t pane] @agent-state running|waiting|done|failed|off"
+        }
+        let state = c.words.get_cloned(1) ?? "off"
+        if state != "off" && (a.windows[j].panes[i].job || a.windows[j].panes[i].done) { return "!cannot override a job or exited pane" }
+        a.windows[j].panes[i].agent_state = match state {
+            "running" | "waiting" | "done" | "failed" => state.clone()
+            "off" => ""
+            _ => return "!expected running, waiting, done, failed or off"
+        }
+        a.dirty = true
+        return "+"
+    }
+    match c.verb {
+        "version" => return "+Bloodmux $VERSION\n"
+        "has-session" | "has" => return "+"
+        "list-sessions" => {
+            let attached = if a.hidden { "" } else { " (attached)" }
+            let count: u64 = 0
+            for w in a.windows { count += w.panes.len() }
+            let unit = if a.windows.len() == 1 { "window" } else { "windows" }
+            return "+${a.name}: ${a.windows.len()} $unit, $count pane(s)$attached\n"
+        }
+        "events" => return a.events_reply(c)
+        "source-file" => return a.load_settings(first)
+        "bind-key" | "unbind-key" | "set-option" | "set-hook" => {
+            let error = configure(mut a.prefs,c)
+            if !error.is_empty() { return "!$error" }
+            a.dirty = true
+            return "+"
+        }
+        "list-keys" | "show-hooks" => return bindings_text(a.prefs,c.verb == "show-hooks")
+        "show-options" => {
+            let follow = if a.prefs.follow { "on" } else { "off" }
+            let hints = if a.prefs.show_hints { "on" } else { "off" }
+            let color = std.text.fmt_hex_u64(a.prefs.accent.to_u64(),6)
+            return "+@accent #$color\n@resize-step ${a.prefs.step_size}\n@show-hints $hints\nfocus-follows-mouse $follow\n"
+        }
+        "show-menu" => { a.menu(.Menu); return "+" }
+        "show-jobs" => { a.menu(.Jobs); return "+" }
+        "save-session" => {
+            let snapshot = snapshot_session(a)
+            if snapshot.is_empty() { return "!session exceeds snapshot limits" }
+            return "+$snapshot"
+        }
+        "scratchpad" => {
+            let profile = shell_profile(first) ?? return "!Unknown scratchpad profile"
+            if profile == .Empty || c.words.len() > 1 { return "!Expected a single shell profile" }
+            if !first.is_empty() && !a.scratch.is_empty() && !a.scratch[0].done && profile != a.scratch[0].profile {
+                return "!Exit the existing scratchpad shell before changing its profile"
+            }
+            return a.toggle_scratch(profile)
+        }
+        "save-template" | "load-template" | "list-templates" | "choose-template" => {
+            return a.template_command(c,data_folder("templates"))
+        }
+        "job-history" => return a.job_history(c.flags.contains("J"))
+        "wait-job" | "job-log" => return a.job_reply(c)
+        "run-shell" => return a.start_job(c)
+        "list-jobs" => if c.flags.contains("J") { return panes_json(a,0,true,true) } else { return a.list_jobs(c.format) }
+        "list-windows" => if c.flags.contains("J") { return a.windows_json() } else { return a.list_windows(c.format) }
+        "new-window" => return a.new_window(c)
+        "next-window" => { a.activate(a.step(false)); return "+" }
+        "previous-window" => { a.activate(a.step(true)); return "+" }
+        "last-window" => { a.activate(a.last()); return "+" }
+        "select-window" => {
+            if c.flags.contains("n") { a.activate(a.step(false)); return "+" }
+            if c.flags.contains("p") { a.activate(a.step(true)); return "+" }
+            if c.flags.contains("l") { a.activate(a.last()); return "+" }
+        }
+        "detach-client" | "detach" => { a.hidden = true; hide_host(a.hwnd); return "+" }
+        "kill-session" => { a.quit = true; return "+" }
+        _ => ()
+    }
+    let .Some((j,i)) = a.target_pane(c) else { return "!no such window or pane" }
+    let id = a.windows[j].panes[i].id
+    match c.verb {
+        "attach-session" | "attach" | "a" => {
+            a.activate(j)
+            a.hidden = false
+            show_host(a.hwnd)
+        }
+        "select-window" => {
+            if j == a.active && c.flags.contains("T") { a.activate(a.last()) }
+            else { a.activate(j) }
+        }
+        "rename-window" => {
+            if c.words.len() != 1 { return "!expected a workspace name" }
+            let err = a.rename_error(j,first)
+            if !err.is_empty() { return "!$err" }
+            a.windows[j].name = first.clone()
+            a.dirty = true
+        }
+        "kill-window" => {
+            if !c.flags.is_empty() || !c.words.is_empty() { return "!use kill-window [-t window]" }
+            a.drop_workspace(j)
+        }
+        "list-panes" => {
+            if c.flags.contains("J") { return panes_json(a,j,c.flags.contains("s"),false) }
+            return a.list_panes(j,c.format,c.flags.contains("s"))
+        }
+        "find" => {
+            a.activate(j)
+            a.focus(id)
+            a.menu(.Find)
+            if !first.is_empty() { a.select_field(); a.edit_draft(first) }
+        }
+        "markdown" => return a.open_markdown(j,id,first,SplitOptions { across:c.flags.contains("h"), detached:c.flags.contains("d") })
+        "send-keys" | "send" => {
+            if a.windows[j].panes[i].done { return "!pane has exited" }
+            let data = send_bytes(c.words,c.flags.contains("l"))
+            if a.windows[j].panes[i].profile == .Empty { return "!use display-message -I for an empty pane" }
+            a.windows[j].panes[i].children[0].write_all(data) catch { std.sys.IoError { .. } => return "!send failed" }
+        }
+        "read-selection" => {
+            if !c.words.is_empty() || !c.flags.is_empty() { return "!use read-selection [-t target]" }
+            return "+${a.windows[j].panes[i].term.selected_text()}"
+        }
+        "capture-pane" => {
+            let .Some(text) = capture_rows(mut a.windows[j].panes[i].term,c.start,c.end,c.flags.contains("J")) else { return "!invalid history range" }
+            if !c.flags.contains("p") { a.buffer = text }
+            else { return "+$text\n" }
+        }
+        "set-buffer" | "setb" => a.buffer = first
+        "paste-buffer" | "pasteb" => a.windows[j].panes[i].paste(a.buffer,false)
+        "display-message" | "display" => {
+            if c.flags.contains("I") {
+                let bytes = std.enc.base64_decode_vec(first,.Standard) ?? return "!bad input"
+                if a.windows[j].panes[i].profile != .Empty { return "!display-message -I requires an empty pane" }
+                a.windows[j].panes[i].term.feed(bytes)
+                a.changed(j)
+            } else {
+                let fmt = if first == "" { "#{session_name}:#{window_index}.#{pane_index}" } else { first }
+                let msg = a.expand(j,i,fmt)
+                if c.flags.contains("p") { return "+$msg\n" }
+                a.status = msg
+                a.dirty = true
+            }
+        }
+        "pipe-pane" | "pipep" => {
+            let cmd: Option<std.sys.Command> = if first.is_empty() { .None } else { .Some(pipe_command(first)) }
+            return a.pipe_pane(j,i,c.flags,move cmd)
+        }
+        "select-pane" | "swap-pane" | "group-pane" | "ungroup-pane" | "float-pane" | "select-tab" | "resize-pane" => return a.tile_command(c,j,i)
+        "move-pane" => return a.relocate_pane(c,j,id)
+        "split-window" | "new-tab" => {
+            let p = if first == "" && !c.words.is_empty() { Profile.Empty }
+                else { shell_profile(first) ?? return "!unknown profile" }
+            let n = a.windows[j].panes.len()
+            a.split_in(j,id,p,SplitOptions { across:c.flags.contains("h"),detached:c.flags.contains("d"),tab:c.verb == "new-tab" },c.cwd)
+            if a.windows[j].panes.len() == n { return "!${a.status}" }
+            if c.flags.contains("P") {
+                let fmt = if c.format.is_empty() { "#{session_name}:#{window_index}.#{pane_index}" } else { c.format.clone() }
+                return "+${a.expand(j,n,fmt)}\n"
+            }
+        }
+        "kill-pane" | "killp" => a.remove_pane(j,i)
+        _ => return "!unknown command (see bloodmux --help)"
+    }
+    "+"
+}
+
+test "tmux addressing, literal input and named control keys" {
+    let c = parse_cmd(["send-keys","-t","dev:0.1","hello","Enter"],"default")
+    assert c.session == "dev" && c.pane == "1"
+    assert send_bytes(c.words,false) == "hello\r"
+    assert send_bytes(["Enter","C-c"],true) == "EnterC-c"
+    assert send_bytes(["C-c","Tab","Space"],false) == "\x03\t "
+    assert parse_cmd(["pipe-pane","-Ot","dev:0.0"],"test").session == "dev"
+    assert !valid_name("../other")
+}

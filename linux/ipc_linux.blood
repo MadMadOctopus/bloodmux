@@ -1,0 +1,119 @@
+namespace bloodmux
+
+// Linux x86-64: an abstract AF_UNIX address needs no socket directory or stale
+// file cleanup. SOCK_SEQPACKET preserves request boundaries. Authenticate
+// both ends because abstract addresses have no filesystem permissions.
+priv const CAP: u32 = 131072
+pub extern service Pipe {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn bind(fd: i32, @ptr name: [u8], n: u32) -> i32 = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen"
+    fn connect(fd: i32, @ptr name: [u8], n: u32) -> i32 = "connect"
+    fn accept(fd: i32, addr: u64, len: u64, flags: i32) -> i32 = "accept4"
+    fn send(fd: i32, @ptr data: [u8], n: u64, flags: i32) -> i64 = "send"
+    fn recv(fd: i32, @ptr mut data: [u8], n: u64, flags: i32) -> i64 = "recv"
+    fn options(fd: i32, level: i32, opt: i32, @ptr mut data: [u32], mut n: u32) -> i32 = "getsockopt"
+    fn timeout(fd: i32, level: i32, opt: i32, @ptr data: [u64], n: u32) -> i32 = "setsockopt"
+    fn close(fd: i32) -> i32 = "close"
+    fn uid() -> u32 = "geteuid"
+    fn env(@ptr key: [u8], @ptr value: [u8], overwrite: i32) -> i32 = "setenv"
+    fn sleep(us: u32) -> i32 = "usleep"
+    fn link(@ptr path: [u8], @ptr mut dst: [u8], n: u64) -> i64 = "readlink"
+}
+
+priv fn socket_prefix() -> str needs { Pipe } { "bloodmux-${Pipe.uid()}-" }
+priv fn address(name: str) -> str needs { Pipe } { "\x01\x00\x00${socket_prefix()}$name" }
+
+priv fn local_user(fd: i32) -> bool needs { Pipe } {
+    let cred = Vec.filled<u32>(3,0)
+    let n: u32 = 12
+    Pipe.options(fd,1,17,mut cred,mut n) == 0 && n == 12 && cred[1] == Pipe.uid()
+}
+
+pub struct Server {
+    h: i32
+    peer: i32 = -1
+    since: u64 = 0
+    buf: Vec<u8>
+    pages: ReplyPages = ReplyPages {}
+}
+
+pub fn Server.listen(name: str) -> Option<Server> needs { Pipe } {
+    let fd = Pipe.socket(1,0x80805,0)
+    if fd < 0 { return .None }
+    let addr = address(name)
+    if Pipe.bind(fd,addr,addr.len().to_u32()) != 0 || Pipe.listen(fd,32) != 0 {
+        let _ = Pipe.close(fd)
+        return .None
+    }
+    .Some(Server { h:fd,buf:Vec.filled<u8>(CAP.to_u64(),0) })
+}
+
+pub fn Server.disconnect(mut s: Server) needs { Pipe } {
+    if s.peer >= 0 { let _ = Pipe.close(s.peer); s.peer = -1 }
+}
+
+pub fn Server.receive(mut s: Server) -> Option<str> needs { Pipe } {
+    if s.peer < 0 {
+        s.peer = Pipe.accept(s.h,0,0,0x80800)
+        if s.peer < 0 { return .None }
+        if !local_user(s.peer) { s.disconnect(); return .None }
+        s.since = std.perf.now_ns()
+    }
+    let n = Pipe.recv(s.peer,mut s.buf,CAP.to_u64(),32)
+    if n < 0 && std.perf.now_ns()-s.since < 2000000000 { return .None }
+    if n <= 0 || n > CAP.to_i64() { s.disconnect(); return .None }
+    .Some(std.text.from_utf8_slice(s.buf[0..n.to_u64()]) ?? "")
+}
+
+pub fn Server.reply(mut s: Server, msg: str) needs { Pipe } {
+    let _ = Pipe.send(s.peer,msg,msg.len(),0x4000)
+    s.disconnect()
+}
+
+priv fn packet(name: str, data: str) -> str needs { Pipe } {
+    if data.len() > CAP.to_u64() { return "!command too long" }
+    let fd = Pipe.socket(1,0x80005,0)
+    if fd < 0 { return "!cannot open socket" }
+    defer { let _ = Pipe.close(fd) }
+    let addr = address(name)
+    let wait: Vec<u64> = [4,0]
+    if Pipe.timeout(fd,1,20,wait,16) != 0 || Pipe.timeout(fd,1,21,wait,16) != 0 ||
+        Pipe.connect(fd,addr,addr.len().to_u32()) != 0 || !local_user(fd) { return "!cannot reach session $name" }
+    if Pipe.send(fd,data,data.len(),0x4000) != data.len().to_i64() { return "!could not send command" }
+    let buf = Vec.filled<u8>(CAP.to_u64(),0)
+    let n = Pipe.recv(fd,mut buf,CAP.to_u64(),32)
+    if n <= 0 || n > CAP.to_i64() { return "!incomplete reply from $name" }
+    std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? "!invalid reply"
+}
+
+priv fn sessions() -> str needs { Pipe, std.sys.Fs } {
+    let table = std.sys.Fs.read_text("/proc/net/unix") ?? return "!cannot enumerate local sockets"
+    let prefix = " @${socket_prefix()}"
+    let out = "+"
+    let seen: Vec<str> = []
+    for row in table.split("\n") {
+        let at = row.find(prefix) ?? continue
+        let name = row[at+prefix.len()..row.len()]
+        if !valid_name(name) || seen.contains(name) { continue }
+        seen.push(name.clone())
+        let reply = request(name,["list-sessions"])
+        if reply.starts_with("+") { out.push(reply[1..reply.len()]) }
+    }
+    if out == "+" { "!no sessions" } else { out }
+}
+
+priv fn read_link(path: str) -> str needs { Pipe } {
+    let buf = Vec.filled<u8>(4096,0)
+    let n = Pipe.link("$path\x00",mut buf,4096)
+    if n <= 0 || n >= 4096 { return "" }
+    std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+}
+
+priv fn exe_path() -> str needs { Pipe } { read_link("/proc/self/exe") }
+
+priv fn put_env(key: str, val: str) needs { Pipe } {
+    let _ = Pipe.env("$key\x00","$val\x00",1)
+}
+
+priv fn sleep_ms(ms: u32) needs { Pipe } { let _ = Pipe.sleep(ms*1000) }

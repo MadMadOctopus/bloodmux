@@ -1,0 +1,304 @@
+namespace bloodmux
+
+// Win64 COM interfaces from d2d1.h and dwrite.h. The HWND thread owns
+// drawing and cleanup. Only this file interprets vtable slots.
+// Load from System32 on first paint so command-line clients and detached
+// sessions do not need to initialize a graphics device.
+@repr(C)
+@derive(Copy)
+priv struct TargetProps {
+    kind: u32 = 2 // D2D1_RENDER_TARGET_TYPE_HARDWARE, never choose WARP silently
+    format: u32 = 0
+    alpha: u32 = 0
+    dpi_x: f32 = 96.0
+    dpi_y: f32 = 96.0
+    usage: u32 = 0
+    feature_level: u32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct HwndProps {
+    hwnd: u64
+    width: u32
+    height: u32
+    present: u32 = 2 // IMMEDIATELY, don't wait for vblank on the PTY thread
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Ink {
+    r: f32
+    g: f32
+    b: f32
+    a: f32 = 1.0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Shape {
+    left: f32
+    top: f32
+    right: f32
+    bottom: f32
+    radius_x: f32 = 0.0
+    radius_y: f32 = 0.0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Origin {
+    x: f32
+    y: f32
+}
+
+@repr(C)
+@derive(Copy)
+priv struct TextBounds {
+    left: f32 = 0.0
+    top: f32 = 0.0
+    width: f32 = 0.0
+    trailing: f32 = 0.0
+    height: f32 = 0.0
+    layout_w: f32 = 0.0
+    layout_h: f32 = 0.0
+    bidi_depth: u32 = 0
+    lines: u32 = 0
+}
+
+pub shareable extern service Direct {
+    priv fn library(@ptr name: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    priv fn unload(dll: u64) -> i32 = "FreeLibrary"
+    @indirect priv fn factory(fp: u64, kind: u32, @ptr iid: [u32], options: u64, mut out: u64) -> i32;
+    @indirect priv fn writer(fp: u64, kind: u32, @ptr iid: [u32], mut out: u64) -> i32;
+    @indirect priv fn release(fp: u64, obj: u64) -> u32;
+    @indirect priv fn target(fp: u64, obj: u64, props: TargetProps, window: HwndProps, mut out: u64) -> i32;
+    @indirect priv fn resize(fp: u64, obj: u64, size: Extent) -> i32;
+    @indirect priv fn solid(fp: u64, obj: u64, ink: Ink, props: u64, mut out: u64) -> i32;
+    @indirect priv fn color(fp: u64, obj: u64, ink: Ink);
+    @indirect priv fn draw(fp: u64, obj: u64);
+    @indirect priv fn end_draw(fp: u64, obj: u64, tag1: u64, tag2: u64) -> i32;
+    @indirect priv fn fill(fp: u64, obj: u64, shape: Shape, brush: u64);
+    @indirect priv fn clip(fp: u64, obj: u64, rect: Shape, antialias: u32);
+    @indirect priv fn text_format(fp: u64, obj: u64, @ptr family: [u16], collection: u64,
+        weight: u32, style: u32, stretch: u32, size: f32, @ptr locale: [u16], mut out: u64) -> i32;
+    @indirect priv fn wrapping(fp: u64, obj: u64, mode: u32) -> i32;
+    @indirect priv fn layout(fp: u64, obj: u64, @ptr text: [u16], n: u32, format: u64,
+        w: f32, h: f32, pixels_per_dip: f32, transform: u64, natural: i32, mut out: u64) -> i32;
+    @indirect priv fn metrics(fp: u64, obj: u64, mut bounds: TextBounds) -> i32;
+    @indirect priv fn text(fp: u64, obj: u64, move origin: Origin, layout: u64, brush: u64, options: u32);
+}
+
+priv fn method(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(obj).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+priv fn release_com(obj: u64) needs { std.Unsafe, Direct } {
+    if obj != 0 { let _ = Direct.release(method(obj,2),obj) } // IUnknown::Release
+}
+
+priv struct TextRun {
+    format: u64 = 0
+    text: str = ""
+    layout: u64 = 0
+    used: u64 = 0
+}
+
+// The current backend is selected once for the whole frame. Layouts and
+// formats are device independent. Only the target and brush depend on the GPU.
+pub struct Canvas {
+    fonts: Fonts
+    gdi: u64 = 0
+    d2d: u64 = 0
+    dwrite: u64 = 0
+    factory: u64 = 0
+    writer: u64 = 0
+    target: u64 = 0
+    brush: u64 = 0
+    size: Extent = Extent {}
+    cache: Vec<TextRun> = []
+    tick: u64 = 0
+    failed: bool = false
+}
+
+priv fn ink(color: u32) -> Ink {
+    Ink { r:((color>>16)&255).to_f32()/255.0, g:((color>>8)&255).to_f32()/255.0, b:(color&255).to_f32()/255.0 }
+}
+
+// D2D1_ROUNDED_RECT begins with D2D1_RECT_F. Plain fills and clips
+// read only those four coordinates. GDI's corner argument is a diameter.
+priv fn shape(r: Rect, corner: i32) -> Shape {
+    let radius = corner.to_f32()/2.0
+    Shape { left:r.x.to_f32(), top:r.y.to_f32(), right:(r.x+r.w).to_f32(),
+        bottom:(r.y+r.h).to_f32(), radius_x:radius, radius_y:radius }
+}
+
+priv fn text_format(writer: u64, family: str, size: f32, weight: u32) -> u64 needs { std.Unsafe, Direct } {
+    let format: u64 = 0
+    let hr = Direct.text_format(method(writer,15),writer,std.sys.utf8_to_utf16_nul(family),0,
+        weight,0,5,size,std.sys.utf8_to_utf16_nul("en-us"),mut format)
+    if hr < 0 || format == 0 { return 0 }
+    if Direct.wrapping(method(format,5),format,1) < 0 { release_com(format); return 0 }
+    format
+}
+
+priv fn setup_graphics(mut dc: Canvas) -> bool needs { Win, std.Unsafe, Direct } {
+    dc.d2d = Direct.library(std.sys.utf8_to_utf16_nul("d2d1.dll"),0,0x800)
+    dc.dwrite = Direct.library(std.sys.utf8_to_utf16_nul("dwrite.dll"),0,0x800)
+    if dc.d2d == 0 || dc.dwrite == 0 { return false }
+    let .Some(create) = Win.proc_address(dc.d2d,c"D2D1CreateFactory") else { return false }
+    let .Some(write) = Win.proc_address(dc.dwrite,c"DWriteCreateFactory") else { return false }
+    // IID_ID2D1Factory and IID_IDWriteFactory, four little-endian DWORDs.
+    let d2id: Vec<u32> = [0x06152247,0x465a6f50,0x8b114592,0x07603bfd]
+    let dwid: Vec<u32> = [0xb859ee5a,0x4b5bd838,0xdc1ae8a2,0x48db937d]
+    if Direct.factory(create.raw,1,d2id,0,mut dc.factory) < 0 || dc.factory == 0 { return false }
+    if Direct.writer(write.raw,0,dwid,mut dc.writer) < 0 || dc.writer == 0 { return false }
+    dc.fonts.regular = text_format(dc.writer,"Consolas",17.0,400)
+    dc.fonts.bold = text_format(dc.writer,"Consolas",17.0,700)
+    dc.fonts.label = text_format(dc.writer,"Segoe UI",14.0,500)
+    dc.fonts.heading = text_format(dc.writer,"Segoe UI",15.0,650)
+    if dc.fonts.regular == 0 || dc.fonts.bold == 0 || dc.fonts.label == 0 || dc.fonts.heading == 0 { return false }
+    dc.cache = Vec.filled<TextRun>(256,TextRun {})
+    true
+}
+
+// The worker owns no App, fonts or pane data. Its only graphics call is
+// CreateHwndRenderTarget on a multithreaded Direct2D factory. The UI thread
+// keeps that factory and HWND alive and dispatches window messages until join.
+priv fn start_target(mut dc: Canvas, hwnd: u64, w: i32, h: i32, mut jobs: Vec<std.sys.Thread<u64>>)
+    needs { Win, std.Unsafe, Direct, std.sys.Threads } {
+    if !setup_graphics(mut dc) { close_graphics(mut dc); return }
+    let props = HwndProps { hwnd,width:w.to_u32(),height:h.to_u32() }
+    dc.size = Extent { w,h }
+    let args = (method(dc.factory,14),dc.factory,props)
+    let job = std.sys.Thread.spawn(args, { move data =>
+        let (fp,factory,window) = move data
+        let ptr: u64 = 0
+        if Direct.target(fp,factory,TargetProps {},window,mut ptr) < 0 { 0 } else { ptr }
+    })
+    match move job {
+        .Ok(worker) => jobs.push(move worker)
+        .Err(_) => () // The regular paint path can initialize synchronously.
+    }
+}
+
+priv fn finish_target(mut dc: Canvas, mut jobs: Vec<std.sys.Thread<u64>>) -> bool {
+    if jobs.is_empty() || !jobs[0].is_finished() { return false }
+    let worker = jobs.pop() ?? return false
+    dc.target = std.sys.Thread.join(move worker)
+    true
+}
+
+// A DXGI call can send a synchronous window message. Keep servicing those
+// messages on a close during startup instead of blocking in a premature join.
+priv fn stop_target(mut dc: Canvas, move jobs: Vec<std.sys.Thread<u64>>) needs { Win, Pipe } {
+    let msg = Message {}
+    for worker in move jobs {
+        while !worker.is_finished() {
+            let _ = Win.poll(mut msg,0,0,0,0)
+            Pipe.sleep(1)
+        }
+        dc.target = std.sys.Thread.join(move worker)
+    }
+}
+
+priv fn drop_target(mut dc: Canvas) needs { std.Unsafe, Direct } {
+    release_com(dc.brush)
+    release_com(dc.target)
+    dc.brush = 0
+    dc.target = 0
+}
+
+priv fn close_graphics(mut dc: Canvas) needs { std.Unsafe, Direct } {
+    drop_target(mut dc)
+    for run in dc.cache { release_com(run.layout) }
+    dc.cache.clear()
+    if dc.writer != 0 {
+        for font in [dc.fonts.regular,dc.fonts.bold,dc.fonts.label,dc.fonts.heading] { release_com(font) }
+        release_com(dc.writer)
+    }
+    release_com(dc.factory)
+    dc.writer = 0
+    dc.factory = 0
+    if dc.dwrite != 0 { let _ = Direct.unload(dc.dwrite); dc.dwrite = 0 }
+    if dc.d2d != 0 { let _ = Direct.unload(dc.d2d); dc.d2d = 0 }
+}
+
+priv fn begin_graphics(mut dc: Canvas, hwnd: u64, w: i32, h: i32) -> bool needs { std.Unsafe, Direct } {
+    if dc.target != 0 && (dc.size.w != w || dc.size.h != h) {
+        if Direct.resize(method(dc.target,58),dc.target,Extent { w,h }) < 0 { drop_target(mut dc) }
+    }
+    if dc.target == 0 {
+        let props = HwndProps { hwnd,width:w.to_u32(),height:h.to_u32() }
+        if Direct.target(method(dc.factory,14),dc.factory,TargetProps {},props,mut dc.target) < 0 || dc.target == 0 { return false }
+    }
+    if dc.brush == 0 {
+        if Direct.solid(method(dc.target,8),dc.target,ink(TEXT),0,mut dc.brush) < 0 || dc.brush == 0 { return false }
+    }
+    dc.size = Extent { w,h }
+    dc.failed = false
+    Direct.draw(method(dc.target,48),dc.target) // BeginDraw
+    true
+}
+
+priv fn end_graphics(dc: Canvas) -> bool needs { std.Unsafe, Direct } {
+    Direct.end_draw(method(dc.target,49),dc.target,0,0) >= 0 && !dc.failed
+}
+
+priv fn gpu_rect(dc: Canvas, r: Rect, color: u32, corner: i32) needs { std.Unsafe, Direct } {
+    Direct.color(method(dc.brush,8),dc.brush,ink(color))
+    Direct.fill(method(dc.target,if corner > 0 { 19 } else { 17 }),dc.target,shape(r,corner),dc.brush)
+}
+
+priv fn gpu_clip(dc: Canvas, r: Rect) needs { std.Unsafe, Direct } {
+    Direct.clip(method(dc.target,45),dc.target,shape(r,0),1)
+}
+
+priv fn gpu_pop(dc: Canvas) needs { std.Unsafe, Direct } {
+    Direct.draw(method(dc.target,46),dc.target)
+}
+
+// GDI-compatible DirectWrite advances keep Consolas aligned with the same
+// integer-cell grid used by ConPTY, mouse selection and the fallback renderer.
+priv fn gpu_layout(mut dc: Canvas, face: u64, text: str) -> u64 needs { std.Unsafe, Direct } {
+    // Never pass a GDI handle or a missing format to IDWriteFactory.
+    if face == 0 || (face != dc.fonts.regular && face != dc.fonts.bold && face != dc.fonts.label && face != dc.fonts.heading) {
+        dc.failed = true
+        return 0
+    }
+    // Four choices per hash bucket. Retain hot labels and rows even as
+    // new log lines arrive, with at most 256 live DirectWrite layouts.
+    dc.tick += 1
+    let base = ((std.hash.fnv1a(text) ^ (face>>4))%(dc.cache.len()/4))*4
+    let slot = base
+    for i in base..base+4 {
+        if dc.cache[i].format == face && dc.cache[i].text == text {
+            dc.cache[i].used = dc.tick
+            return dc.cache[i].layout
+        }
+        if dc.cache[i].used < dc.cache[slot].used { slot = i }
+    }
+    let units = std.utf16.utf8_to_utf16(text)
+    let layout: u64 = 0
+    let hr = Direct.layout(method(dc.writer,19),dc.writer,units,units.len().to_u32(),face,
+        65536.0,128.0,1.0,0,0,mut layout)
+    if hr < 0 || layout == 0 { dc.failed = true; return 0 }
+    release_com(dc.cache[slot].layout)
+    dc.cache[slot] = TextRun { format:face,text:text.clone(),layout,used:dc.tick }
+    layout
+}
+
+priv fn gpu_text(mut dc: Canvas, face: u64, x: i32, y: i32, color: u32, text: str) needs { std.Unsafe, Direct } {
+    let layout = gpu_layout(mut dc,face,text)
+    if layout == 0 { return }
+    Direct.color(method(dc.brush,8),dc.brush,ink(color))
+    Direct.text(method(dc.target,28),dc.target,Origin { x:x.to_f32(),y:y.to_f32() },layout,dc.brush,4)
+}
+
+priv fn gpu_extent(mut dc: Canvas, face: u64, text: str) -> Extent needs { std.Unsafe, Direct } {
+    let layout = gpu_layout(mut dc,face,text)
+    let m = TextBounds {}
+    if layout == 0 || Direct.metrics(method(layout,60),layout,mut m) < 0 { dc.failed = true; return Extent {} }
+    Extent { w:(m.trailing+0.5).to_i32(), h:(m.height+0.5).to_i32() }
+}

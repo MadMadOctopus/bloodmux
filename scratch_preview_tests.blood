@@ -1,0 +1,61 @@
+namespace bloodmux
+
+test "scratchpad opens from the last palette row over Markdown and returns to the same preview" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Win, Pipe, Clipboard.Live, Direct, std.os.Libc, pty.PtySys } {
+            let doc = std.sys.Fs.resolve("README.md")?
+            assert markdown_path(doc)
+            if std.sys.Env.var("BLOODMUX_GPU_TEST") == .Some("1") {
+                let first = Session.open(1,.PowerShell)?
+                let hwnd = create_window("Scratchpad test",false)
+                assert hwnd != 0
+                let a = app_start("test","Shell",hwnd,make_fonts(hwnd),move first)
+                let dc = Canvas { fonts:a.fonts }
+                a.w = 1164
+                a.h = 710
+                a.reflow()
+                assert a.open_markdown(0,1,doc,SplitOptions { across:true }) == "+"
+                assert a.current() == 1 && a.previews[0].markdown
+                assert paint(mut a,mut dc,"gpu")
+                for pass in 0..3 {
+                    a.pump()
+                    a.refresh_markdown()
+                    let area = a.windows[0].layout.content(2)
+                    a.right_click(area.x+20,area.y+35,false)
+                    assert a.mode == .Menu
+                    if pass == 1 { a.edit_draft("scratch") }
+                    for _ in 0..5 { a.event(Message { code:0x20a,wp:65416*65536 }) }
+                    let menu = modal_box(a)
+                    let x = menu.x+40
+                    let y = menu.y+menu.h-32
+                    a.motion(x,y)
+                    assert paint(mut a,mut dc,"gpu")
+                    assert menu_items(a)[a.choice].0 == "Toggle scratchpad"
+                    click_at(mut a,x,y)
+                    if pass == 0 {
+                        assert a.mode == .Profiles(.Scratchpad)
+                        assert paint(mut a,mut dc,"gpu")
+                        let r = modal_box(a)
+                        click_at(mut a,r.x+25,r.y+60)
+                    }
+                    assert a.mode == .Scratch && a.scratch.len() == 1
+                    for _ in 0..6 {
+                        a.pump()
+                        a.refresh_markdown()
+                        assert paint(mut a,mut dc,"gpu")
+                        Pipe.sleep(15)
+                    }
+                    let hide = scratch_hide(scratch_box(a))
+                    if pass == 0 { click_at(mut a,hide.x+5,hide.y+5) }
+                    else { assert a.handle_key(83,vt.KeyMods { alt:true }) }
+                    assert !a.quit && a.mode == .Normal && a.current() == 1 && a.scratch[0].id == 3
+                    assert paint(mut a,mut dc,"gpu")
+                }
+                assert a.handle_key(83,vt.KeyMods { alt:true }) && a.mode == .Scratch
+                assert paint(mut a,mut dc,"gpu")
+                close_graphics(mut dc)
+                a.shutdown()
+            }
+        }
+    }
+}

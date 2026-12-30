@@ -1,0 +1,75 @@
+namespace bloodmux
+
+test "event log stays quiet during normal output and returns only new metadata after a cursor" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys } {
+        let a = input_app(Session.open(1,.Empty)?)
+        let all = parse_cmd(["events","-t","test"],"other")
+        assert all.session == "test"
+        a.observe()
+        let first = a.log.seq
+        let cursor = parse_cmd(["events","$first"],"test")
+        assert a.events_reply(all).contains("client-attached")
+        for i in 0..40 {
+            a.windows[0].panes[0].term.feed_str("secret $i\r\n")
+            a.reflow()
+            a.observe()
+        }
+        assert a.log.seq == first && a.events_reply(cursor) == "+"
+        a.open(.Empty,true)
+        a.observe()
+        let result = a.events_reply(cursor)
+        assert result.contains("pane-created") && result.contains("pane-selected")
+        assert result.contains("layout-changed") && result.contains("%1")
+        assert !result.contains("client-attached") && !result.contains("secret")
+        a.windows[0].panes[1].title = "secret"
+        a.windows[0].name = "secret"
+        a.windows[0].layout.toggle_float()
+        a.observe()
+        let renamed = a.events_reply(cursor)
+        assert renamed.contains("pane-renamed") && renamed.contains("window-renamed") && !renamed.contains("secret")
+        a.hidden = true
+        a.observe()
+        assert a.events_reply(all).contains("client-detached")
+        a.shutdown()
+    }
+}
+
+test "event stream tracks jobs, moves and closed workspace identities" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys } {
+        let a = input_app(Session.open(1,.Empty)?)
+        a.observe()
+        a.open(.Empty,true)
+        a.windows[0].panes[1].job = true
+        a.observe()
+        assert a.create_workspace(4,"other",.Empty,false) == .Some(1)
+        a.observe()
+        let result = a.move_pane(0,1,1,3,SplitOptions { across:true })
+        assert result.is_empty()
+        a.observe()
+        a.windows[1].panes[1].done = true
+        a.windows[1].panes[1].exit_code = 7
+        a.observe()
+        let last = a.log.records[a.log.records.len()-1]
+        assert last.name == "job-exited" && last.status == 7 && last.window_id == "@1" && last.pane_id == "%1"
+        a.drop_workspace(1)
+        a.observe()
+        let all = a.events_reply(parse_cmd(["events"],"test"))
+        assert all.contains("job-started") && all.contains("job-exited") && all.contains("pane-moved")
+        assert all.contains("pane-closed") && all.contains("window-closed") && all.contains("window-selected")
+        a.shutdown()
+    }
+}
+
+test "event history evicts old records and rejects stale or invalid cursors" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys } {
+        let a = input_app(Session.open(1,.Empty)?)
+        for _ in 0..EVENT_LIMIT+2 { note_event(mut a.log,"pane-selected",0,1,-1) }
+        assert a.log.records.len() == EVENT_LIMIT && a.log.records[0].seq == 3
+        assert a.events_reply(parse_cmd(["events","1"],"test")).starts_with("!event history expired")
+        assert a.events_reply(parse_cmd(["events","oops"],"test")).starts_with("!")
+        assert a.events_reply(parse_cmd(["events","9999"],"test")).starts_with("!")
+        let lines = a.events_reply(parse_cmd(["events"],"test"))
+        assert lines.starts_with("+") && lines.len() < CAP.to_u64()
+        a.shutdown()
+    }
+}

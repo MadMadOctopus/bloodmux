@@ -1,0 +1,16 @@
+Package {
+    name: "muxbench"
+    version: "1.0.0"
+    entry: "muxbench.main"
+    windows: Windows { product: "MuxBench", description: "Windows pane benchmark" }
+    ffi: Ffi {
+        symbols: [
+            "GetFullPathNameW", "GetModuleFileNameW", "SetEnvironmentVariableW",
+            "CreateEventW", "WaitForSingleObject", "SetEvent", "CloseHandle", "Sleep",
+            "GetStdHandle", "ReadConsoleW", "OpenProcess", "GetProcessTimes",
+            "K32GetProcessMemoryInfo", "FindWindowExW", "GetWindowThreadProcessId",
+            "IsWindowVisible", "IsIconic", "GetClientRect", "GetDpiForWindow", "SetWindowPos"
+        ]
+        windows: Link { libs: ["user32"] }
+    }
+}

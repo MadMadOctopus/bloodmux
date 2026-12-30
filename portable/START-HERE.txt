@@ -1,0 +1,98 @@
+BLOODMUX 0.5.3  |  Windows x64
+
+Extract the entire Bloodmux folder to a writable location and keep it together.
+Use Windows 10 version 1809 or newer, or Windows 11, with Windows PowerShell
+5.1. Running a built copy does not require the Blood compiler.
+
+Try the app
+  Double-click bloodmux.exe. Choose + Tab in a tile or press Ctrl+Shift+T
+  and pick a shell. Split pane creates a separate tile.
+  Use + Workspace or Ctrl+Shift+N for a new workspace. Ctrl+Tab switches
+  workspaces. Alt+drag onto a workspace in the left sidebar to move a pane.
+  Click the session name to collapse the sidebar. Click the logo to expand.
+  Double-click a workspace or tab to rename it. In text fields, click to
+  place the caret or drag to select. Delete or Backspace clears a selection.
+  Double-click a word to select it. Ctrl+Left/Right moves by word.
+  Hold Shift with Ctrl+Left/Right to select by word. Ctrl+A selects all.
+  Ctrl+Shift+F searches the pane. Drag the dotted grip to move the bar.
+  Ctrl+F4 or Alt+W closes the focused pane. Enter confirms, Esc cancels.
+  Drag dividers to resize. Alt+Space floats a pane. Right-click for more.
+  PowerShell 7 is optional and separate. Use an installed copy or unpack
+  Microsoft's x64 ZIP under PowerShell\7 beside bloodmux.exe. See docs\commands.md.
+  WSL panes require an installed distribution with Windows interop enabled.
+  Keep wsl\bloodmux next to the app in its wsl folder. See docs\commands.md for
+  shortcuts, named sessions, pane messaging and pipes.
+
+Check the version
+  Press Alt+P or run bloodmux version in a pane for the running session.
+  Use bloodmux --version or bloodmux -V for the executable on disk.
+
+File previews
+  At a shell prompt, Ctrl+Shift+M inserts "bloodmux markdown -h " for you.
+  Complete the path and press Enter. In the viewer, Ctrl+Shift+M switches
+  between plain text and Markdown. The source file stays unchanged.
+  Alt+P then Preview file opens the filename field. Tab and Shift+Tab
+  cycle matches in the pane's folder. Press Enter to open a file or folder.
+  Local UTF-8 text files up to 256 KiB are supported.
+
+Recovery and workspace tools
+  Startup asks about recovery only after an unexpected exit. For a saved
+  layout after a normal close, use bloodmux new-session -R -s main.
+  Recovery opens fresh shells without replaying commands.
+  Alt+P then type "template" to save or open one workspace.
+  Alt+S opens a scratchpad terminal. Hide it and the shell stays alive.
+  New splits and tabs inherit compatible folders. Use read-selection to
+  get a pane's selected text without changing the clipboard.
+  Ctrl+click an HTTP(S) link or a local Markdown path like README.md:42.
+  See docs\commands.md for wait-job, job-log, job-history and recover-session.
+
+Controls
+  Alt+Arrows focuses a neighbor. Add Shift to resize or Ctrl to swap.
+  Alt+T opens a tab in a tile. Alt+PageUp / PageDown switches tabs.
+  Ctrl+Shift+F searches history in the current pane. Drag the dotted grip
+  to move the search bar. Double-click it to dock it in the pane header.
+  Alt+J previews jobs and agents.
+  Alt+P opens the searchable menu. Try "Markdown" or "Run background job".
+  Ctrl+Shift+S saves a layout. Ctrl+Shift+O opens that quick save in a
+  new session. Restore starts fresh shells and leaves running jobs behind.
+  See docs\commands.md for CLI examples, events and the sample bloodmux.conf.example.
+
+Renderer
+  The terminal paints immediately with GDI while Direct2D starts in the
+  background. Graphics resources are released after five seconds with the
+  session detached or minimized. In a pane, run
+    bloodmux display-message -p '#{renderer}'
+  Expect gdi-starting briefly, then direct2d-hardware or gdi-fallback.
+  For normal startup benchmarks leave the renderer unset. To require GPU
+  rendering from the first frame, set $env:BLOODMUX_RENDERER = 'gpu' in
+  PowerShell before starting a session or Run-Benchmark.exe from that
+  terminal. Use 'gdi' for a GDI comparison. Close that PowerShell window
+  to discard the setting.
+
+Benchmark Bloodmux
+  Double-click Run-Benchmark.exe for one pass. Allow about a minute. Leave
+  the test windows visible and untouched. WSL is optional for this test.
+  The runner saves raw JSON and a Markdown summary under results\run-...\
+  on each run. From PowerShell in this folder, use three passes for a
+  more stable result.
+
+    .\Run-Benchmark.exe --full
+
+Compare another terminal multiplexer
+  Copy benchmark\bloodmux.json to benchmark\rust.json and adapt its
+  arguments to the other application. See benchmark\README.md for the
+  adapter contract. Once the adapter is ready, run
+
+    .\Run-Benchmark.exe --full "C:\path\to\other-mux.exe"
+
+  If your CLI is a separate executable, append its full path in quotes.
+  This runs both apps three times in alternating order on this PC. Allow
+  about six minutes and leave the PC on the same power plan throughout.
+  Share comparison.md and the six JSON files from the new results folder,
+  plus the adapter and build details. Review them before sharing.
+  Reports include machine characteristics and executable hashes.
+
+The tests use PowerShell and measure window startup, command readiness,
+pane-to-pane delivery time, CPU and memory. Resource figures cover the
+window-owning process. See benchmark\README.md for the full protocol.
+See LICENSE for Bloodmux licensing and notices for third-party licenses.

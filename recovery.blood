@@ -1,0 +1,201 @@
+namespace bloodmux
+
+// A snapshot describes how to reopen a project. The terminal transcript,
+// paste buffer, process command lines, jobs and pipe commands stay private.
+priv const SNAPSHOT_LIMIT: u64 = 262143
+priv const SAVED_WINDOWS: u64 = 64
+priv const SAVED_PANES: u64 = 128
+
+@derive(std.Json)
+priv struct SavedPane {
+    id: u64
+    profile: str
+    title: str
+    cwd: str
+}
+
+// Arena indices remain stable, including holes left by closed tiles.
+// Never serialize an HWND, a session handle or computed split geometry.
+@derive(Copy, std.Json)
+priv struct SavedNode {
+    live: bool
+    pane: u64
+    a: u64
+    b: u64
+    across: bool
+    ratio: i32
+}
+
+@derive(std.Json)
+priv struct SavedWindow {
+    number: u64
+    id: u64
+    name: str
+    visited: u64
+    panes: Vec<SavedPane>
+    tree: Vec<SavedNode>
+    tabs: Vec<TabGroup>
+    floats: Vec<FloatPane>
+    focus: u64
+    zoom: bool
+}
+
+@derive(std.Json)
+priv struct SavedSession {
+    version: u64
+    active: u64
+    next_id: u64
+    next_window: u64
+    tick: u64
+    windows: Vec<SavedWindow>
+}
+
+priv fn snapshot_session(a: App) -> str {
+    snapshot_range(a,0,a.windows.len(),a.active)
+}
+
+priv fn snapshot_range(a: App, start: u64, end: u64, selected: u64) -> str {
+    if end-start > SAVED_WINDOWS { return "" }
+    let count: u64 = 0
+    let windows: Vec<SavedWindow> = []
+    for j in start..end {
+        let w = a.windows[j]
+        count += w.panes.len()
+        if count > SAVED_PANES { return "" }
+        let panes: Vec<SavedPane> = []
+        for p in w.panes {
+            panes.push(SavedPane { id:p.id,profile:profile_key(p.profile),title:p.title.clone(),cwd:pane_path(p,a.launch_dir) })
+        }
+        let tree: Vec<SavedNode> = []
+        for n in w.layout.tree {
+            let node = if n.live { n } else { Node { live:false } }
+            tree.push(SavedNode { live:node.live,pane:node.pane,a:node.a,b:node.b,across:node.across,ratio:node.ratio })
+        }
+        windows.push(SavedWindow {
+            number:w.number,id:w.id,name:w.name.clone(),visited:w.visited,panes,tree
+            tabs:w.layout.tabs.clone(),floats:w.layout.floats.clone(),focus:w.layout.focus,zoom:w.layout.zoom
+        })
+    }
+    let saved = SavedSession { version:1,active:selected-start,next_id:a.next_id,next_window:a.next_window,tick:a.tick,windows }
+    if !valid_snapshot(saved) { return "" }
+    let text = std.json.encode(saved)
+    if text.len() <= SNAPSHOT_LIMIT { text } else { "" }
+}
+
+// Validate every reference before calling Layout.place or spawning a shell.
+// A valid split tree has exactly one leaf per pane and one parent per child.
+priv fn valid_tree(w: SavedWindow, ids: Vec<u64>) -> bool {
+    if w.tree.is_empty() || w.tree.len() > MAX_PANES*2-1 { return false }
+    let seen = Vec.filled<bool>(w.tree.len(),false)
+    let stack: Vec<u64> = [0]
+    let leaves: Vec<u64> = []
+    while !stack.is_empty() {
+        let i = stack.pop() ?? return false
+        if i >= w.tree.len() || seen[i] { return false }
+        seen[i] = true
+        let n = w.tree[i]
+        if !n.live { return false }
+        if n.pane == 0 {
+            if n.ratio <= 0 || n.ratio >= 1000 { return false }
+            stack.push(n.a)
+            stack.push(n.b)
+        } else {
+            if !ids.contains(n.pane) || leaves.contains(n.pane) { return false }
+            leaves.push(n.pane)
+        }
+    }
+    for i in 0..w.tree.len() { if w.tree[i].live != seen[i] { return false } }
+    leaves.len() == ids.len()
+}
+
+priv fn valid_overlays(w: SavedWindow, ids: Vec<u64>) -> bool {
+    let used: Vec<u64> = []
+    for group in w.tabs {
+        if group.members.len() < 2 || group.members.len() > ids.len() || !group.members.contains(group.selected) { return false }
+        for id in group.members {
+            if !ids.contains(id) || used.contains(id) || (id == w.focus && group.selected != id) { return false }
+            used.push(id)
+        }
+    }
+    let frames: Vec<u64> = []
+    for f in w.floats {
+        if !ids.contains(f.pane) || frames.contains(f.pane) { return false }
+        for group in w.tabs {
+            if group.members.contains(f.pane) && group.selected != f.pane { return false }
+        }
+        for v in [f.rect.x,f.rect.y,f.rect.w,f.rect.h] { if v < 0 || v > 65535 { return false } }
+        frames.push(f.pane)
+    }
+    true
+}
+
+priv fn valid_snapshot(saved: SavedSession) -> bool {
+    if saved.version != 1 || saved.windows.len() > SAVED_WINDOWS || saved.active >= saved.windows.len() { return false }
+    // Leave room for monotonic ID allocation after restoring a hand-edited file.
+    if saved.tick > 9007199254740991 || saved.next_id > 9007199254740991 || saved.next_window > 9007199254740991 { return false }
+    let panes: Vec<u64> = []
+    for j in 0..saved.windows.len() {
+        let w = saved.windows[j]
+        if !window_name_ok(w.name) || w.number > 2147483647 || w.id >= saved.next_window || w.visited > saved.tick { return false }
+        if j > 0 && saved.windows[j-1].number >= w.number { return false }
+        for k in 0..j {
+            if saved.windows[k].id == w.id || saved.windows[k].name == w.name { return false }
+        }
+        if w.panes.is_empty() || w.panes.len() > MAX_PANES || panes.len()+w.panes.len() > SAVED_PANES { return false }
+        let ids: Vec<u64> = []
+        for p in w.panes {
+            if p.id == 0 || p.id >= saved.next_id || panes.contains(p.id) { return false }
+            let .Some(profile) = shell_profile(p.profile) else { return false }
+            if profile_key(profile) != p.profile || !directory_ok(profile,p.cwd) || p.title.len() > 256 || !safe_line(p.title) { return false }
+            panes.push(p.id)
+            ids.push(p.id)
+        }
+        if !ids.contains(w.focus) || !valid_tree(w,ids) || !valid_overlays(w,ids) { return false }
+    }
+    true
+}
+
+priv fn reopen_window(w: SavedWindow) -> Workspace {
+    let tree: Vec<Node> = []
+    for n in w.tree {
+        tree.push(Node { live:n.live,pane:n.pane,a:n.a,b:n.b,across:n.across,ratio:n.ratio })
+    }
+    let layout = Layout { tree,tabs:w.tabs.clone(),floats:w.floats.clone(),focus:w.focus,zoom:w.zoom }
+    Workspace { id:w.id,number:w.number,name:w.name.clone(),visited:w.visited,panes:Vec.new_linear<Session>(),layout }
+}
+
+// Called on startup with a fresh stream placeholder. Prepare separately so
+// a failure partway through cannot discard an existing shell or leak a child.
+priv fn restore_session(mut a: App, text: str) -> str needs { pty.PtySys, std.os.Libc } {
+    if a.windows.len() != 1 || a.windows[0].panes.len() != 1 || a.windows[0].panes[0].profile != .Empty || !a.pipes.is_empty() {
+        return "Restore requires a fresh session"
+    }
+    if text.is_empty() || text.len() > SNAPSHOT_LIMIT { return "Empty or oversized Bloodmux snapshot" }
+    let saved = std.json.decode<SavedSession>(text) ?? return "Cannot read Bloodmux snapshot"
+    if !valid_snapshot(saved) { return "Invalid layout or unsupported Bloodmux snapshot version" }
+    let windows = Vec.new_linear<Workspace>()
+    for j in 0..saved.windows.len() {
+        let w = saved.windows[j]
+        windows.push(reopen_window(w))
+        for p in w.panes {
+            let profile = shell_profile(p.profile) ?? .Empty
+            let pane = Session.open_at(p.id,profile,p.cwd) catch {
+                std.sys.IoError { kind,.. } => {
+                    for opened in move windows { opened.stop() }
+                    return "Could not start ${p.profile} in ${w.name} ($kind). Check the shell and saved directory."
+                }
+            }
+            pane.title = p.title.clone()
+            windows[j].panes.push(move pane)
+        }
+    }
+    let old = std.mem.replace(mut a.windows,move windows)
+    for placeholder in move old { placeholder.stop() }
+    a.active = saved.active
+    a.next_id = saved.next_id
+    a.next_window = saved.next_window
+    a.tick = saved.tick
+    a.reset_input()
+    for j in 0..a.windows.len() { a.arrange(j) }
+    ""
+}

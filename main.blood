@@ -1,0 +1,129 @@
+namespace bloodmux
+
+priv const VERSION: str = "0.5.3"
+priv fn help() -> str {
+    "Windows $HELP".replace("PROFILES","powershell|wsl|pwsh|cmd").replace("ALIAS_EXAMPLE","Set-Alias tmux bloodmux (PowerShell) or alias tmux=bloodmux (WSL)")
+}
+
+// Export the session both ways for calls from WSL back to the Windows CLI.
+// /p translates the executable path. Leave native tmux's variables alone.
+priv fn wsl_exports(previous: str) -> str {
+    let exports = "BLOODMUX_SESSION:BLOODMUX_PANE:BLOODMUX_EXE/p"
+    for entry in previous.split(":") {
+        if entry.is_empty() { continue }
+        let key = entry.split("/")[0]
+        if key == "BLOODMUX_SESSION" || key == "BLOODMUX_PANE" || key == "BLOODMUX_EXE" { continue }
+        exports.push(":")
+        exports.push(entry)
+    }
+    exports
+}
+
+// The launcher can see a different PATH from a terminal or an IDE. Keep
+// inherited commands first and add only actual PowerShell 7 directories.
+priv fn pwsh_path(path: str, roots: Vec<str>) -> str needs { std.sys.Fs } {
+    let result = path.clone()
+    for base in roots {
+        if base.is_empty() || !drive_path(base) || base.contains(";") { continue }
+        let folder = std.path.join_in(.Windows,base,"PowerShell\\7")
+        if path.split(";").contains(folder) { continue }
+        let file = std.path.join_in(.Windows,folder,"pwsh.exe")
+        if (try std.sys.Fs.stat(file)) is .Ok(info) && info.kind == .File {
+            if !result.is_empty() && !result.ends_with(";") { result.push(";") }
+            result.push(folder)
+            break
+        }
+    }
+    result
+}
+
+priv fn session_environment(name: str, exe: str) needs { Pipe, std.sys.Env, std.sys.Fs } {
+    let dir = std.path.parent_in(.Windows,exe) ?? ""
+    let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    let path = pwsh_path(std.sys.Env.var("PATH") ?? "",[
+        std.sys.Env.var("ProgramFiles") ?? "",std.path.join_in(.Windows,local,"Programs"),
+        dir.clone(),std.path.join_in(.Windows,local,"Bloodmux")
+    ])
+    if !dir.is_empty() {
+        let wsl = std.path.join_in(.Windows,dir,"wsl")
+        put_env("PATH","$dir;$wsl;$path")
+    }
+    put_env("BLOODMUX_EXE",exe)
+    put_env("BLOODMUX_SESSION",name)
+    put_env("WSLENV",wsl_exports(std.sys.Env.var("WSLENV") ?? ""))
+}
+
+test "WSL exports preserve unrelated variables and do not claim tmux" {
+    let fresh = wsl_exports("")
+    assert fresh == "BLOODMUX_SESSION:BLOODMUX_PANE:BLOODMUX_EXE/p"
+    let inherited = wsl_exports("WORK/p:BLOODMUX_PANE:TOOL/ul:BLOODMUX_EXE/p:")
+    assert inherited == "$fresh:WORK/p:TOOL/ul"
+    assert wsl_exports(inherited) == inherited
+}
+
+priv fn run_platform(name: str, title: str, hidden: bool, startup: Startup, move first: Session, mut server: Server) -> u8 needs { Win, std.Unsafe, Direct, std.sys.Threads, Clipboard, Pipe, std.sys.Fs, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let hwnd = create_window(name,hidden)
+    if hwnd == 0 { first.stop(); return report("could not create window") }
+    let small = window_icon(hwnd,true)
+    let large = window_icon(hwnd,false)
+    defer {
+        if small != 0 { let _ = Win.destroy_icon(small) }
+        if large != 0 { let _ = Win.destroy_icon(large) }
+    }
+    let _ = Pipe.detach()
+    let a = app_start(name,title,hwnd,make_fonts(hwnd),move first)
+    let err = a.initialize_host(hidden,startup)
+    if !err.is_empty() { a.shutdown(); return report(err) }
+    let backend = std.sys.Env.var("BLOODMUX_RENDERER") ?? "auto"
+    let dc = Canvas { fonts:a.fonts }
+    let jobs = Vec.new_linear<std.sys.Thread<u64>>()
+    let code: u8 = 0
+    let msg = Message {}
+    let hidden_since: u64 = 0
+    let blink = Win.blink_time()
+    while !a.quit && Win.alive(hwnd) != 0 {
+        for _ in 0..128 {
+            if Win.poll(mut msg,0,0,0,1) == 0 { break }
+            a.event(msg)
+            if !a.queued.is_empty() { a.perform_queued() }
+            if a.quit { break }
+        }
+        if a.quit || Win.alive(hwnd) == 0 { break }
+        let rect = BoxPx {}
+        let _ = Win.client(hwnd,mut rect)
+        let minimized = rect.right <= 0 || rect.bottom <= 0 || Win.minimized(hwnd) != 0
+        if !minimized { a.update_size(rect.right,rect.bottom) }
+        service_host(mut a,mut server)
+        if finish_target(mut dc,mut jobs) { a.dirty = true }
+        // Keep a warm device for quick switches. Repeated driver teardown
+        // and recreation is expensive and can leave driver allocations behind.
+        if a.hidden || minimized {
+            if hidden_since == 0 { hidden_since = std.perf.now_ns() }
+            if jobs.is_empty() && dc.factory != 0 && std.perf.now_ns()-hidden_since >= 5000000000 {
+                suspend_graphics(mut a,mut dc)
+            }
+        } else {
+            hidden_since = 0
+        }
+        if has_field(a.mode) {
+            let focused = !a.hidden && !minimized && Win.keyboard_focus() == hwnd && Win.foreground_window() == hwnd
+            if focused && !a.editor.focused { blink = Win.blink_time() }
+            a.tick_caret(focused,std.perf.now_ns(),blink)
+        }
+        if !a.hidden && !minimized && a.dirty {
+            a.dirty = false
+            if !paint_visible(mut a,mut dc,backend,mut jobs) {
+                std.sys.Stdio.eprintln("Bloodmux could not render the window ($backend)")
+                code = 1
+                break
+            }
+        }
+        let _ = Win.wait(0,0,12,0x04FF,4)
+    }
+    a.autosave(std.perf.now_ns(),true)
+    stop_target(mut dc,move jobs)
+    close_graphics(mut dc)
+    a.shutdown()
+    if code == 0 && !mark_closed(startup.auto) { std.sys.Stdio.eprintln("Could not clear session recovery marker") }
+    code
+}

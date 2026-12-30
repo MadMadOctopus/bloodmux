@@ -1,0 +1,30 @@
+namespace bloodmux
+
+priv fn render(mut a: App, mut dc: Canvas) needs { Win, std.Unsafe, Direct } {
+    prepare_frame(dc)
+    let show_cursor = !has_field(a.mode) && a.mode != .Scratch && a.mode != .ScratchPaste
+    fill(dc,Rect { w:a.w,h:a.h },BG)
+    let j = a.active
+    for i in 0..a.windows[j].panes.len() {
+        let id = a.windows[j].panes[i].id
+        let area = a.windows[j].layout.area(id)
+        if area.w <= 0 || area.h <= 0 || a.windows[j].layout.is_float(id) { continue }
+        let active = id == a.windows[j].layout.focus
+        paint_term(mut dc,mut a.windows[j].panes[i],area,active,false,a.prefs.accent,show_cursor)
+        paint_tile_tabs(mut dc,a,id)
+    }
+    if a.drag is .Move { id } { paint_drop(mut dc,a,id) }
+    if !a.windows[j].layout.zoom {
+        for overlay in a.windows[j].layout.floats {
+            let id = overlay.pane
+            let i = a.windows[j].index(id)
+            let area = a.windows[j].layout.area(id)
+            let active = id == a.windows[j].layout.focus
+            paint_term(mut dc,mut a.windows[j].panes[i],area,active,true,a.prefs.accent,show_cursor)
+            paint_tile_tabs(mut dc,a,id)
+        }
+    }
+    paint_bar(mut dc,a)
+    if a.mode == .Scratch || a.mode == .ScratchPaste { paint_scratch(mut dc,mut a) }
+    if a.mode != .Normal && a.mode != .Prefix && a.mode != .Scratch { paint_dialog(mut dc,a) }
+}

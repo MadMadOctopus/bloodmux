@@ -1,0 +1,129 @@
+namespace bloodmux
+
+@repr(C)
+@derive(Copy)
+pub struct Message {
+    hwnd: u64 = 0
+    code: u32 = 0
+    pad: u32 = 0
+    wp: u64 = 0
+    lp: u64 = 0
+    time: u32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    reserved: u32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Extent {
+    w: i32 = 0
+    h: i32 = 0
+}
+
+pub service Clipboard {
+    fn read(hwnd: u64) -> str
+    fn write(hwnd: u64, text: str) -> bool
+}
+
+// A single host dispatch path for visible and detached sessions on both platforms.
+priv fn service_host(mut a: App, mut server: Server)
+    needs { Win, Pipe, std.sys.Process, std.sys.Env, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    a.pump()
+    a.refresh_markdown()
+    a.poll_settings()
+    if server.receive() is .Some(raw) {
+        if raw.starts_with("~") {
+            let answer = server.pages.resume(raw)
+            server.reply(answer)
+        } else {
+            let answer = a.execute(raw)
+            if answer.len() <= CAP.to_u64() { server.reply(answer) }
+            else {
+                let first_page = server.pages.begin(move answer)
+                server.reply(first_page)
+            }
+        }
+    }
+    server.pages.expire()
+    if !a.quit { a.dispatch_hooks(); a.autosave(std.perf.now_ns(),false) }
+    if !a.restore_copy.is_empty() {
+        let copy_name = std.mem.take(mut a.restore_copy)
+        let path = snapshot_path(a.name,"",false)
+        let saved = read_snapshot(path)
+        if saved.is_empty() { a.status = "No readable quick save for ${a.name}. Use Ctrl+Shift+S to save." }
+        else if request(copy_name,["has-session"]) == "+" { a.status = "Session $copy_name is already open" }
+        else if (try std.json.decode<SavedSession>(saved)) is .Ok(layout) && valid_snapshot(layout) {
+            let c = Command { verb:"restore-session",session:copy_name.clone(),words:[path.clone()] }
+            a.status = if spawn_host(c,true) { "Opening saved layout in $copy_name" } else { "Could not open a new session" }
+        } else { a.status = "Invalid quick save" }
+        a.dirty = true
+    }
+    if a.save_requested {
+        a.save_requested = false
+        let result = write_snapshot(a.name,"",snapshot_session(a)).trim()
+        let path = result[1..result.len()]
+        a.status = if result.starts_with("+") { "Saved $path" } else { path.clone() }
+        a.dirty = true
+    }
+}
+
+pub struct Startup {
+    profile: Profile
+    cwd: str
+    snapshot: str
+    auto: str
+    offer: str
+}
+
+// This shared signature includes the thread service used for Windows GPU initialization.
+priv fn run_window(name: str, title: str, profile: Profile, hidden: bool, cwd: str, snapshot: str, prompt: RecoveryPrompt) -> u8 needs { Win, std.Unsafe, Direct, std.sys.Threads, Clipboard, Pipe, std.sys.Fs, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let .Some(server) = Server.listen(name) else { return report("cannot create session $name (already open or unavailable)") }
+    defer { let _ = Pipe.close(server.h) }
+    session_environment(name,exe_path())
+    let auto = if std.sys.Env.var("BLOODMUX_AUTOSAVE") == .Some("0") { "" } else { recovery_path(name,true) }
+    let offer = recovery_offer(auto,prompt)
+    let first = if !offer.is_empty() { Session.open(1,.Empty) ?? return report("cannot initialize recovery") }
+    else if cwd.is_empty() {
+        Session.open(1,profile) catch {
+            std.sys.IoError { kind,.. } => return report(launch_error(profile,kind,cwd))
+        }
+    } else { Session.open_at(1,profile,cwd) ?? return report("cannot start ${profile.name()} in $cwd") }
+    let startup = Startup { profile,cwd:cwd.clone(),snapshot:snapshot.clone(),auto,offer }
+    run_platform(name,title,hidden,startup,move first,mut server)
+}
+
+pub fn App.initialize_host(mut a: App, hidden: bool, startup: Startup) -> str
+    needs { Win, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc, Pipe } {
+    a.launch_dir = std.sys.Fs.resolve(".") ?? ""
+    a.hidden = hidden
+    a.recovery.path = startup.auto.clone()
+    if !startup.offer.is_empty() {
+        a.recovery.fresh_profile = startup.profile
+        a.recovery.fresh_dir = startup.cwd.clone()
+        a.recovery.offer = startup.offer.clone()
+        a.menu(.Recover)
+    }
+    if !startup.snapshot.is_empty() {
+        let err = restore_session(mut a,startup.snapshot)
+        if !err.is_empty() { return err }
+    }
+    if std.sys.Env.var("BLOODMUX_CONFIG") is .Some(path) {
+        if !path.is_empty() {
+            let result = a.load_settings(path)
+            if result != "+" { a.status = result[1..result.len()].clone() }
+        }
+    }
+    if !mark_running(startup.auto) { a.status = "Cannot track unexpected exits. Saved layouts remain available." }
+    a.observe()
+    ""
+}
+
+pub fn App.update_size(mut a: App, w: i32, h: i32) needs { pty.PtySys } {
+    if w <= 0 || h <= 0 || (a.w == w && a.h == h) { return }
+    a.w = w
+    a.h = h
+    a.resize_scratch()
+    for j in 0..a.windows.len() { a.arrange(j) }
+    a.dirty = true
+}

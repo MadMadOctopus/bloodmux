@@ -1,0 +1,198 @@
+namespace bloodmux
+
+priv const HELP: str = """
+terminal multiplexer
+
+  bloodmux -V | --version         Local executable
+  bloodmux version [-t session]   Running session (also shown in Alt+P)
+
+  bloodmux new-session [-d|-R] [-s name] [-n window] [-c directory] [PROFILES]
+  bloodmux list-sessions | attach-session -t name | detach-client -s name
+  bloodmux new-window [-dEPS] [-t session:index] [-n name] [-c directory] [-F format] [profile]
+  bloodmux list-windows [-J] [-t session] [-F format]
+  bloodmux select-window [-lnpT] [-t window] | rename-window [-t window] name
+  bloodmux next-window | previous-window | last-window [-t session]
+  bloodmux kill-window [-t window] | move-pane [-dhv] [-s src-pane] [-t dst-pane]
+  bloodmux split-window [-hdvP] [-c directory] [-F format] [-t target] [profile|empty]
+  bloodmux list-panes [-sJ] [-t window] [-F format]
+  bloodmux send-keys [-l] [-t target] [--] key ...
+  bloodmux pipe-pane [-IOo] [-t target] [shell-command]
+  bloodmux display-message -I [-t target]  < input
+  bloodmux display-message -p [-t target] [format]
+  bloodmux read-selection [-t target]
+  bloodmux capture-pane [-pJ] [-S start] [-E end] [-t target]
+  bloodmux find [-t target] [text] | kill-pane [-t target]
+  bloodmux select-pane [-LRUD] [-T title] [-t target]
+  bloodmux resize-pane [-LRUDZ] [-t target] [cells]
+  bloodmux swap-pane [-dUD] [-s source] [-t target]
+  bloodmux new-tab [-dP] [-t target] [-c directory] [profile]
+  bloodmux select-tab [-p] [-t target] | float-pane [-t target]
+  bloodmux group-pane [-s source] [-t target] | ungroup-pane [-t target]
+  bloodmux scratchpad [-t session] [PROFILES]
+  bloodmux save-template [-f] [-t workspace] name | list-templates
+  bloodmux load-template [-d] [-n workspace] [-t session] name
+  bloodmux save-session [-p] [-t session] [file]
+  bloodmux recover-session [-d] [-p] [-s session] [-t source]
+  bloodmux restore-session [-d] [-s session] [file]
+  bloodmux markdown [-hd] [-t target] file[:line]  (alias: view)
+  bloodmux wait-job -t target [-T seconds] | job-log -t target [-r reader]
+  bloodmux job-history [-t session] [-J]
+  bloodmux run-shell -b [-P] [-F format] [-n name] [-c directory] command
+  bloodmux list-jobs [-J] [-t session] [-F format] | show-jobs
+  bloodmux set-option -p [-t pane] @agent-state running|waiting|done|failed|off
+  bloodmux events [-t session] [after-sequence] | subscribe [-t session] [count]
+  bloodmux source-file path | set-option -g option value | show-options
+  bloodmux bind-key [-n] key action | unbind-key [-n] key | list-keys
+  bloodmux set-hook -g event action | set-hook -gu event | show-hooks
+  bloodmux set-buffer text | paste-buffer [-t target]
+  bloodmux has-session | kill-session -t session
+
+Normal launch prompts only after an unexpected exit. Use new-session -R to ask explicitly.
+Targets: dev:build.1, dev:0.1, :build, :0.1, 1 or %1. Indices start at zero.
+Windows are workspaces. Ctrl+B then C creates one, W lists and comma renames.
+Optional shell alias: ALIAS_EXAMPLE
+Ctrl+Shift+T opens a tab, Ctrl+Shift+N creates a workspace.
+Ctrl+F4 or Alt+W closes the focused pane after confirmation.
+Ctrl+Shift+M inserts the preview command or toggles Markdown in a preview.
+Alt+P > Preview file supports Tab and Shift+Tab completion.
+Alt+P opens the menu. Ctrl+Shift+F searches, Ctrl+Shift+S saves the layout.
+See README.md for supported tmux options.
+"""
+
+priv fn report(msg: str) -> u8 needs { std.sys.Stdio } {
+    if msg.starts_with("+") {
+        if msg.len() > 1 { std.sys.Stdio.write_out(msg[1..msg.len()]) catch { std.sys.IoError { .. } => return 1 } }
+        return 0
+    }
+    std.sys.Stdio.eprintln(if msg.starts_with("!") { msg[1..msg.len()].clone() } else { msg.clone() })
+    1
+}
+
+priv fn stream_input(c: Command) -> u8 needs { Pipe, std.sys.Stdio } {
+    // Resolve an index once. If a pane closes, later chunks must never
+    // silently switch to whichever pane inherited that index.
+    let target = if c.target.is_empty() { ":" } else { c.target.clone() }
+    let resolved = request(c.session,["display-message","-p","-t",target,"#{pane_id}"])
+    if !resolved.starts_with("+%") { return report(resolved) }
+    let at = resolved[1..resolved.len()].trim()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) ?? return 1
+        if n == 0 { return 0 }
+        let data = std.enc.base64_str(chunk.view_of(),.Standard)
+        let r = request(c.session,["display-message","-I","-t",at.clone(),"--",data])
+        if r != "+" { return report(r) }
+    }
+}
+
+priv fn spawn_host(c: Command, visible: bool) -> bool needs { std.sys.Process, Pipe } {
+    let cmd = std.sys.command(exe_path())
+    cmd.args = [if visible { "restore-session" } else { "host" },"-s",c.session.clone()]
+    if !c.title.is_empty() { cmd.args.push("-n"); cmd.args.push(c.title.clone()) }
+    if !c.cwd.is_empty() { cmd.args.push("-c"); cmd.args.push(c.cwd.clone()) }
+    if c.verb == "restore-session" && !visible { cmd.args.push("-r") }
+    cmd.args.push("--")
+    cmd.args.push(c.words.get_cloned(0) ?? profile_key(default_shell()))
+    let options = std.sys.SpawnOptions.piped()
+    options.detached = true
+    options.stdout = .Null
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd,options) ?? return false
+    let result = child.detach()
+    match move result {
+        .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; child.abort(); return false }
+        .Ok(_) => true
+    }
+}
+
+priv fn launch(c: Command) -> u8 needs { std.sys.Process, std.sys.Stdio, Pipe } {
+    if !spawn_host(c,false) { return report("could not launch Bloodmux") }
+    for _ in 0..100 {
+        sleep_ms(50)
+        if request(c.session,["has-session"]) == "+" { return 0 }
+    }
+    report("session did not start")
+}
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 48 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 45 || c == 95) { return false }
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, pty.PtySys, Win, Clipboard.Live, Pipe, Direct, std.sys.Threads.Live } {
+            let args = std.os.args()
+            let c = parse_cmd(args,std.sys.Env.var("BLOODMUX_SESSION") ?? "main")
+            if !c.bad.is_empty() { return report(c.bad) }
+            if c.verb == "--version" || c.verb == "-V" {
+                if args.len() != 1 { return report("use bloodmux version -t session to query a running session") }
+                return report("+Bloodmux $VERSION\n")
+            }
+            if c.verb == "--help" || c.verb == "-h" { std.sys.Stdio.write_out("Bloodmux $VERSION   ${help()}") catch { std.sys.IoError { .. } => return 1 }; return 0 }
+            if !valid_name(c.session) { return report("invalid session name") }
+            if c.verb == "ls" || c.verb == "list-sessions" { return report(sessions()) }
+            if args.is_empty() && request(c.session,["attach-session"]) == "+" { return 0 }
+            if c.verb == "subscribe" { return subscribe(c) }
+            if c.verb == "source-file" || c.verb == "markdown" {
+                if c.words.len() != 1 { return report("specify a file") }
+                let source = c.words[0].clone()
+                let suffix = ""
+                if c.verb == "markdown" {
+                    let (file,line) = file_ref(source) ?? return report("use a local file with an optional positive line number")
+                    source = client_file(file)
+                    if source.is_empty() { return report("use a supported local file path") }
+                    if line > 0 { suffix = ":$line" }
+                }
+                let path = std.sys.Fs.resolve(source) ?? return report("cannot resolve file")
+                args[args.len()-1] = "$path$suffix"
+            }
+            if c.verb == "save-session" { return save_from_client(c) }
+            if c.verb == "recover-session" {
+                let source = if c.target.is_empty() { c.session.clone() } else { c.target.clone() }
+                if !valid_name(source) || !c.words.is_empty() { return report("use recover-session [-d] [-p] [-s session] [-t source]") }
+                let best = best_layout(recovery_path(source,false),c.flags.contains("p"))
+                if best.is_empty() { return report("no valid automatic layout for $source") }
+                c.verb = "restore-session"
+                c.words = [best]
+            }
+            if c.verb == "restore-session" || (c.verb == "host" && c.flags.contains("r")) {
+                if c.words.len() > 1 { return report("use restore-session [-d] [-s session] [file]") }
+                let path = snapshot_path(c.session,c.words.get_cloned(0) ?? "",false)
+                let data = read_snapshot(path)
+                if data.is_empty() { return report("cannot read snapshot $path") }
+                if request(c.session,["has-session"]) == "+" { return report("session already exists") }
+                if c.flags.contains("d") { c.words = [path.clone()]; return launch(c) }
+                return run_window(c.session,"Shell",.Empty,c.verb == "host","",data,.Never)
+            }
+            if c.verb == "new-session" || c.verb == "new" || c.verb == "host" {
+                if c.flags.contains("R") && c.flags.contains("d") { return report("a recovery prompt needs a visible window") }
+                if !c.title.is_empty() && !window_name_ok(c.title) { return report("invalid workspace name") }
+                let p = shell_profile(c.words.get_cloned(0) ?? "") ?? return report("unknown shell profile")
+                if c.flags.contains("d") {
+                    if request(c.session,["has-session"]) == "+" { return report("session already exists") }
+                    return launch(c)
+                }
+                let prompt = if args.is_empty() { RecoveryPrompt.AfterInterruption }
+                    else if c.verb != "host" && c.flags.contains("R") { RecoveryPrompt.Always }
+                    else { RecoveryPrompt.Never }
+                return run_window(c.session,if c.title.is_empty() { "Shell" } else { c.title.clone() },p,c.verb == "host",c.cwd,"",prompt)
+            }
+            // Preserve bare session targets for existing pane scripts. Use :name
+            // to address a workspace explicitly when a session has the same name.
+            if !c.window.is_empty() && c.target == c.window && valid_name(c.target)
+                && (!window_command(c.verb) || c.verb == "list-panes")
+                && number_key(c.target).is_none() && c.target != "-" {
+                if request(c.target,["has-session"]) == "+" { c.session = c.target.clone() }
+            }
+            if c.verb == "wait-job" { return wait_job(c) }
+            if (c.verb == "display-message" || c.verb == "display") && c.flags.contains("I") { return stream_input(c) }
+            report(request(c.session,args))
+        }
+    }
+}

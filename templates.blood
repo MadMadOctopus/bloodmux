@@ -1,0 +1,101 @@
+namespace bloodmux
+
+priv fn template_name_ok(name: str) -> bool {
+    return window_name_ok(name) && !name.contains("\\") && !name.contains("/") && !name.contains("<")
+        && !name.contains(">") && !name.contains("\"") && !name.contains("*") && !name.contains("?") && !name.contains("|")
+}
+
+priv fn template_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let files = std.sys.Fs.list(dir) ?? return []
+    let names: Vec<str> = []
+    for f in files {
+        if f.kind != .File || !f.name.starts_with("tile-") || !f.name.ends_with(".json") || f.name.len() <= 10 { continue }
+        let name = f.name[5..f.name.len()-5]
+        if template_name_ok(name) { names.push(name.clone()) }
+    }
+    names
+}
+
+// A template is a one-workspace snapshot. Allocate all identities again,
+// including the tab selections and floating owners that refer to old IDs.
+priv fn mapped_pane(w: SavedWindow, old: u64, first: u64) -> u64 {
+    if old == 0 { return 0 }
+    for i in 0..w.panes.len() { if w.panes[i].id == old { return first+i } }
+    0
+}
+
+pub fn App.insert_template(mut a: App, text: str, title: str, detached: bool) -> str needs { pty.PtySys, std.os.Libc } {
+    let saved = std.json.decode<SavedSession>(text) ?? return "!Cannot read template"
+    if !valid_snapshot(saved) || saved.windows.len() != 1 { return "!Invalid workspace template" }
+    let w = saved.windows[0]
+    let name = title.clone()
+    if name.is_empty() {
+        name = w.name.clone()
+        let suffix: u64 = 2
+        while a.named(name).is_some() {
+            let base = w.name[0..w.name.floor_char_boundary(std.num.min(74,w.name.len()))]
+            name = "$base $suffix"
+            suffix += 1
+        }
+    }
+    let err = a.rename_error(a.windows.len(),name)
+    if !err.is_empty() { return "!$err" }
+    let fresh = reopen_window(w)
+    fresh.id = a.next_window
+    fresh.number = a.free_slot()
+    fresh.name = name.clone()
+    fresh.visited = 0
+    let first = a.next_id
+    fresh.layout.focus = mapped_pane(w,w.focus,first)
+    for node in mut fresh.layout.tree { node.pane = mapped_pane(w,node.pane,first) }
+    for f in mut fresh.layout.floats { f.pane = mapped_pane(w,f.pane,first) }
+    for group in mut fresh.layout.tabs {
+        group.selected = mapped_pane(w,group.selected,first)
+        for i in 0..group.members.len() { group.members[i] = mapped_pane(w,group.members[i],first) }
+    }
+    for i in 0..w.panes.len() {
+        let p = w.panes[i]
+        let child = Session.open_at(first+i,shell_profile(p.profile) ?? .Empty,p.cwd) catch {
+            std.sys.IoError { kind,.. } => { fresh.stop(); return "!Cannot open template pane ($kind)" }
+        }
+        child.title = p.title.clone()
+        fresh.panes.push(move child)
+    }
+    let _ = a.insert_workspace(move fresh,detached)
+    a.status = "Opened $name"
+    "+"
+}
+
+pub fn App.template_command(mut a: App, c: Command, dir: str) -> str needs { std.sys.Fs, pty.PtySys, std.os.Libc } {
+    if dir.is_empty() { return "!No templates folder available" }
+    if c.verb == "list-templates" || c.verb == "choose-template" {
+        let names = template_names(dir)
+        if c.verb == "choose-template" {
+            if names.is_empty() { return "!Save a workspace template first" }
+            a.templates = names
+            a.menu(.Templates)
+            return "+"
+        }
+        let out = "+"
+        for name in names { out.push(name); out.push("\n") }
+        return out
+    }
+    if c.words.len() != 1 || !template_name_ok(c.words[0]) { return "!Use a workspace name without path characters" }
+    let name = c.words[0]
+    let path = std.path.join_in(std.path.host_flavor(),dir,"tile-$name.json")
+    if c.verb == "load-template" {
+        let text = read_snapshot(path)
+        if text.is_empty() { return "!Workspace template not found" }
+        return a.insert_template(text,c.title,c.flags.contains("d"))
+    }
+    let .Some(j) = a.window_at(c.window) else { return "!No such workspace" }
+    if !c.pane.is_empty() { return "!Choose a workspace to save" }
+    let data = snapshot_range(a,j,j+1,j)
+    if data.is_empty() { return "!Workspace exceeds template limits" }
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return "!Cannot create templates folder" }
+    if !c.flags.contains("f") && (try std.sys.Fs.lstat(path)).is_ok() { return "!Template exists. Choose another name or use -f" }
+    std.sys.Fs.write_atomic(path,data) catch { std.sys.IoError { .. } => return "!Cannot save workspace template" }
+    a.status = "Saved template $name"
+    a.dirty = true
+    "+"
+}

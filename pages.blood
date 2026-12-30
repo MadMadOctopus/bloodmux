@@ -1,0 +1,79 @@
+namespace bloodmux
+
+// Freeze a large reply once, even if the shell continues to scroll.
+// Each continuation is consumed once. Competing large requests fail
+// explicitly rather than splicing together two clients' captures.
+pub struct ReplyPages {
+    text: str = ""
+    cursor: u64 = 0
+    token: str = ""
+    deadline: u64 = 0
+}
+
+pub fn ReplyPages.expire(mut p: ReplyPages) {
+    if p.deadline != 0 && std.perf.now_ns() >= p.deadline { p = ReplyPages {} }
+}
+
+pub fn ReplyPages.begin(mut p: ReplyPages, move content: str) -> str {
+    p.expire()
+    if !p.text.is_empty() { return "!another capture is in progress" }
+    p.text = move content
+    p.next_chunk()
+}
+
+priv fn ReplyPages.next_chunk(mut p: ReplyPages) -> str {
+    let remaining = p.text.len()-p.cursor
+    if remaining <= CAP.to_u64()-1 {
+        let tail = p.text[p.cursor..p.text.len()].clone()
+        p = ReplyPages {}
+        return "=$tail"
+    }
+    let end = p.text.floor_char_boundary(p.cursor+CAP.to_u64()-80)
+    let now = std.perf.now_ns()
+    p.deadline = now+15000000000
+    p.token = "~$now-$end"
+    let reply = "${p.token}\n${p.text[p.cursor..end]}"
+    p.cursor = end
+    reply
+}
+
+pub fn ReplyPages.resume(mut p: ReplyPages, token: str) -> str {
+    p.expire()
+    if p.token.is_empty() || token != p.token { return "!capture expired, please retry" }
+    p.next_chunk()
+}
+
+priv fn request(name: str, args: Vec<str>) -> str needs { Pipe } {
+    if !valid_name(name) { return "!invalid session name" }
+    let reply = packet(name,std.json.encode(args))
+    if !reply.starts_with("~") { return reply }
+    let output = ""
+    while reply.starts_with("~") {
+        let end = reply.find("\n") ?? return "!invalid response"
+        let token = reply[0..end].clone()
+        output.push(reply[end+1..reply.len()])
+        reply = packet(name,token)
+    }
+    if !reply.starts_with("=") { return reply }
+    output.push(reply[1..reply.len()])
+    output
+}
+
+test "large captures page through UTF-8 boundaries and invalidate old cursors" {
+    let text = "+"
+    for _ in 0..70000 { text.push("界 αβ") }
+    let pages = ReplyPages {}
+    let result = pages.begin(text.clone())
+    let out = ""
+    while result.starts_with("~") {
+        assert result.len() <= CAP.to_u64()
+        let end = result.find("\n")?
+        let token = result[0..end].clone()
+        out.push(result[end+1..result.len()])
+        result = pages.resume(token)
+        assert pages.resume(token).starts_with("!")
+    }
+    assert result.starts_with("=")
+    out.push(result[1..result.len()])
+    assert text == out && pages.text.is_empty()
+}

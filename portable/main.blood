@@ -1,0 +1,109 @@
+namespace muxsuite
+
+priv const HELP: str = """
+Run-Benchmark.exe [--once | --full] [rust-host.exe [rust-cli.exe]]
+
+The default is one pass. --full runs three passes per application.
+Include the Rust host to compare both builds using benchmark/rust.json.
+"""
+
+priv fn schedule(rounds: u64, paired: bool) -> Vec<(u64,bool)> {
+    let plan: Vec<(u64,bool)> = []
+    for n in 0..rounds {
+        let rust_first = paired && n%2 == 1
+        plan.push((n+1,rust_first))
+        if paired { plan.push((n+1,!rust_first)) }
+    }
+    plan
+}
+
+priv fn execute(runner: str, root: str, args: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(runner)
+    cmd.cwd = root.clone()
+    cmd.args = args.clone()
+    cmd.stderr = .Inherit
+    let output = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind,.. } => { std.sys.Stdio.eprintln("Cannot start MuxBench ($kind)"); return .None }
+    }
+    if output.status != (.Code { code:0 }) { return .None }
+    .Some(output.stdout.clone())
+}
+
+priv fn suite(args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let first = args.get_cloned(0) ?? ""
+    let start: u64 = if first == "--full" || first == "--once" { 1 } else { 0 }
+    let rounds: u64 = if first == "--full" { 3 } else { 1 }
+    if args.len() > start+2 || (first.starts_with("-") && start == 0) {
+        std.sys.Stdio.eprintln(HELP)
+        return first == "--help"
+    }
+    let root = std.path.parent_in(.Windows,std.sys.Process.self_path() ?? return false) ?? return false
+    let bench = std.path.join_in(.Windows,root,"benchmark")
+    let runner = std.path.join_in(.Windows,bench,"muxbench.exe")
+    let app = std.path.join_in(.Windows,root,"bloodmux.exe")
+    let config = std.path.join_in(.Windows,bench,"bloodmux.json")
+    let adapter = std.path.join_in(.Windows,bench,"rust.json")
+    let paired = args.len() > start
+    if paired && !(std.sys.Fs.exists(adapter) ?? false) {
+        std.sys.Stdio.eprintln("Missing benchmark\\rust.json. See the adapter contract in benchmark/README.md.")
+        return false
+    }
+    let rust = if paired { std.sys.Fs.resolve(args[start]) ?? return false } else { "" }
+    let cli = if args.len() > start+1 { std.sys.Fs.resolve(args[start+1]) ?? return false } else { rust.clone() }
+    for path in [runner.clone(),app.clone(),config.clone(),rust.clone(),cli.clone()] {
+        if !path.is_empty() && !(std.sys.Fs.exists(path) ?? false) {
+            std.sys.Stdio.eprintln("Missing file $path")
+            return false
+        }
+    }
+    let results = std.path.join_in(.Windows,root,"results")
+    std.sys.Fs.make_dir_all(results) catch { std.sys.IoError { .. } => return false }
+    let folder = std.path.join_in(.Windows,results,"run-${std.perf.now_ns()}")
+    std.sys.Fs.create_dir_mode(folder,448) catch { std.sys.IoError { .. } => return false }
+    std.sys.Stdio.eprintln("Reports will be saved in $folder")
+    std.sys.Stdio.eprintln("Leave the test windows visible and untouched. Allow about a minute per pass.")
+    let left: Vec<str> = []
+    let right: Vec<str> = []
+    for (n,other) in schedule(rounds,paired) {
+        let name = if other { "rust" } else { "bloodmux" }
+        let file = std.path.join_in(.Windows,folder,"$name-run$n.json")
+        std.sys.Stdio.eprintln("\n$name  $n / $rounds")
+        let request: Vec<str> = if other {
+            right.push(file.clone())
+            ["run",adapter.clone(),rust.clone(),file,cli.clone()]
+        } else {
+            left.push(file.clone())
+            ["run",config.clone(),app.clone(),file]
+        }
+        if execute(runner,root,request).is_none() { return false }
+    }
+    let summary: Vec<str> = [if paired { "compare" } else { "summary" }]
+    for file in left { summary.push(file.clone()) }
+    for file in right { summary.push(file.clone()) }
+    let table = execute(runner,root,summary) ?? return false
+    let path = std.path.join_in(.Windows,folder,if paired { "comparison.md" } else { "summary.md" })
+    std.sys.write_text(path,table) catch { std.sys.IoError { .. } => return false }
+    std.sys.Stdio.write_out(table) catch { std.sys.IoError { .. } => return false }
+    std.sys.Stdio.eprintln("\nSaved $path")
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let ok = suite(args)
+        if !ok { std.sys.Stdio.eprintln("Run incomplete. Check the extracted folder and the messages above.") }
+        if args.is_empty() && std.sys.Stdio.is_tty(0) {
+            std.sys.Stdio.eprintln("Press Enter to close.")
+            let line = std.bytes.Bytes.new()
+            let _ = std.sys.Stdio.read_in(mut line) ?? 0
+        }
+        if ok { 0 } else { 1 }
+    }
+}
+
+test "single and paired schedules use matched rounds with alternating order" {
+    assert schedule(1,false) == [(1,false)]
+    assert schedule(3,false) == [(1,false),(2,false),(3,false)]
+    assert schedule(3,true) == [(1,false),(1,true),(2,true),(2,false),(3,false),(3,true)]
+}

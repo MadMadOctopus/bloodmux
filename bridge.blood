@@ -1,0 +1,92 @@
+namespace bloodmux
+
+// One shell command per pane, as in tmux pipe-pane. Routes raw PTY bytes,
+// including control sequences. Never derive shell commands from terminal output.
+pub struct Bridge {
+    id: u64
+    child: std.sys.IoChild
+    into_pane: bool
+    from_pane: bool
+    scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    offset: u64 = 0
+}
+
+pub fn Bridge.finish(move b: Bridge) needs { std.sys.Process } {
+    let Bridge { child, .. } = move b
+    child.close_stdin()
+    if (child.wait_within(50000000) ?? .None).is_some() {
+        let _ = child.close_exit() ?? return
+    } else { child.abort() }
+}
+
+pub fn Bridge.pump(mut b: Bridge, mut s: Session) -> bool needs { pty.PtySys, std.os.Libc } {
+    if b.into_pane {
+        b.scratch.clear()
+        let n = b.child.read_stdout_within(mut b.scratch,0) ?? 0
+        if n > 0 { s.write(b.scratch.view_of()) }
+    }
+    if b.from_pane && b.offset < s.output.len() {
+        let remaining = s.output.view_of()[b.offset..s.output.len()]
+        let n = b.child.write_some(remaining) catch {
+            std.sys.IoError { kind, .. } => if kind == .WouldBlock { 0 } else { return false }
+        }
+        b.offset += n
+        if b.offset == s.output.len() { s.output.clear(); b.offset = 0 }
+        else if s.output.len() > 4194304 {
+            s.error = "Pipe stopped: receiver too slow"
+            return false
+        }
+    }
+    if s.done { return false }
+    if b.into_pane && !b.scratch.is_empty() { return true }
+    (b.child.try_wait() ?? return false).is_none()
+}
+
+pub fn App.pump(mut a: App) needs { std.sys.Process, pty.PtySys, std.os.Libc } {
+    if !a.scratch.is_empty() && a.scratch[0].poll() && a.mode == .Scratch { a.dirty = true }
+    for w in 0..a.windows.len() {
+        let changed = false
+        for s in mut a.windows[w].panes {
+            if s.poll() { changed = true }
+        }
+        if changed { a.changed(w) }
+    }
+    let j: u64 = 0
+    while j < a.pipes.len() {
+        if a.locate(a.pipes[j].id) is .Some((w,i)) {
+            if a.pipes[j].pump(mut a.windows[w].panes[i]) { j += 1; continue }
+            a.windows[w].panes[i].forwarding = false
+            a.windows[w].panes[i].output.clear()
+        }
+        let b = a.pipes.remove(j) ?? break
+        b.finish()
+        a.dirty = true
+    }
+}
+
+pub fn App.pipe_pane(mut a: App, w: u64, i: u64, flags: str, move command: Option<std.sys.Command>) -> str needs { std.sys.Process } {
+    a.dirty = true
+    let id = a.windows[w].panes[i].id
+    for j in 0..a.pipes.len() {
+        if a.pipes[j].id != id { continue }
+        let old = a.pipes.remove(j) ?? return "!pipe not found"
+        old.finish()
+        a.windows[w].panes[i].forwarding = false
+        a.windows[w].panes[i].output.clear()
+        if flags.contains("o") { return "+" }
+        break
+    }
+    let .Some(cmd) = move command else { return "+" }
+    let into_pane = flags.contains("I")
+    let from_pane = !into_pane || flags.contains("O")
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    if !into_pane { opts.stdout = .Null }
+    let child = std.sys.spawn_io(cmd,opts) catch {
+        std.sys.IoError { kind, .. } => return "!pipe-pane: $kind"
+    }
+    if !from_pane { child.close_stdin() }
+    a.pipes.push(Bridge { id, child, into_pane, from_pane })
+    a.windows[w].panes[i].forwarding = from_pane
+    "+"
+}

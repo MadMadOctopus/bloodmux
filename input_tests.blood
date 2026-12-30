@@ -1,0 +1,513 @@
+namespace bloodmux
+
+// Verify the exact text sent to the clipboard without changing the user's clipboard.
+priv layer Clipboard.Sample(value: str, expected: str): Clipboard {
+    fn read(_hwnd: u64) -> str { value.clone() }
+    fn write(_hwnd: u64, text: str) -> bool { text == expected }
+}
+
+priv fn input_app(move first: Session) -> App needs { pty.PtySys } {
+    let fonts = Fonts { regular:0, bold:0, label:0, heading:0, cw:9, ch:20 }
+    let a = app_start("test","Shell",0,fonts,move first)
+    a.w = 1020
+    a.h = 675
+    a.reflow()
+    move a
+}
+
+priv fn click_at(mut a: App, x: i32, y: i32) needs { Win, Clipboard, pty.PtySys, std.os.Libc } {
+    let lp = screen_point(x,y)
+    a.event(Message { code:0x201,wp:1,lp })
+    a.event(Message { code:0x202,lp })
+}
+
+test "close and paste buttons activate on release and dragging off cancels the click" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys, Clipboard.Sample("","") } {
+        let s = Session.open(1,.Empty)?
+        let a = input_app(move s)
+        a.open(.Empty,true)
+        a.menu(.Close)
+        let r = modal_box(a)
+        let y = r.y+126
+        click_at(mut a,r.x+50,r.y+60)
+        assert a.mode == .Close
+        a.down(r.x+50,y)
+        assert a.windows[a.active].panes.len() == 2
+        a.motion(r.x+200,y)
+        a.up(r.x+200,y)
+        assert a.mode == .Close && a.windows[a.active].panes.len() == 2
+        click_at(mut a,r.x+200,y)
+        assert a.mode == .Normal && a.windows[a.active].panes.len() == 2
+        a.menu(.Close)
+        click_at(mut a,r.x+132,y)
+        assert a.mode == .Normal && a.windows[a.active].panes.len() == 1 && !a.quit
+        a.menu(.Paste)
+        a.draft = "first\nsecond"
+        click_at(mut a,r.x+250,y)
+        assert a.mode == .Normal && a.draft.is_empty()
+        a.menu(.Paste)
+        a.draft = "first\nsecond"
+        click_at(mut a,r.x+48,y)
+        assert a.mode == .Normal && a.draft.is_empty()
+        a.shutdown()
+    }
+}
+
+test "Esc dismisses every dialog and send buttons change target, insert and run" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys, Clipboard.Sample("","") } {
+        let s = Session.open(1,.Empty)?
+        let a = input_app(move s)
+        a.open(.Empty,true)
+        a.open(.Empty,false)
+        let modes: Vec<Mode> = [.Close,.Paste,.Send,.Menu,.Profiles(.Down)]
+        for mode in modes {
+            a.menu(mode)
+            let box = modal_box(a)
+            a.draft = "draft"
+            click_at(mut a,box.x+box.w-35,box.y+25)
+            assert a.mode == .Normal && a.draft.is_empty() && a.windows[a.active].panes.len() == 3
+        }
+        a.begin_send()
+        let r = modal_box(a)
+        let y = r.y+126
+        assert a.target == 1
+        click_at(mut a,r.x+60,y)
+        assert a.mode == .Send && a.target == 2
+        a.draft = "example"
+        click_at(mut a,r.x+210,y)
+        assert a.mode == .Normal && a.status == "Inserted text in Shell.1"
+        a.w = 420
+        a.begin_send()
+        a.draft = "example"
+        let narrow = modal_box(a)
+        click_at(mut a,narrow.x+40,narrow.y+narrow.h-35)
+        assert a.mode == .Normal && a.status == "Sent text and Enter to Shell.0"
+        a.shutdown()
+    }
+}
+
+test "text drag, Ctrl+C, right click, menu copy and paste into the send dialog" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys, Clipboard.Sample("hello","hello") } {
+        let s = Session.open(1,.Empty)?
+        let a = input_app(move s)
+        a.open(.Empty,true)
+        a.action(.Float)
+        let body = a.windows[a.active].layout.content(2)
+        let x = body.x+PAD+1
+        let y = body.y+PAD+1
+        a.windows[a.active].panes[1].term.feed_str("hello world")
+        for i in 0..3 {
+            a.down(x,y)
+            if i != 0 { a.motion(x+4*a.fonts.cw,y) }
+            a.up(x+4*a.fonts.cw,y)
+            assert a.windows[a.active].panes[1].term.selected_text() == "hello"
+            if i == 0 {
+                assert a.handle_key(67,vt.KeyMods { ctrl:true })
+            } else if i == 1 {
+                a.focus(1)
+                a.event(Message { code:0x204, lp:screen_point(x,y) })
+                assert a.windows[a.active].layout.focus == 2
+            } else {
+                a.event(Message { code:0x204, wp:4, lp:screen_point(x,y) })
+                assert a.mode == .Menu
+                let r = modal_box(a)
+                a.down(r.x+25,r.y+50+3*34+10)
+            }
+            assert a.mode == .Normal && a.status == "Copied selection"
+            assert a.windows[a.active].panes[1].term.selection().is_none()
+        }
+        assert a.handle_key(67,vt.KeyMods { ctrl:true })
+        assert a.status.is_empty()
+        a.right_click(x,y,false)
+        assert a.mode == .Menu
+        assert entries(a.mode)[4].2 == .PasteText
+        a.action(.Send)
+        assert a.handle_key(86,vt.KeyMods { ctrl:true })
+        assert a.draft == "hello"
+        a.shutdown()
+    }
+}
+
+test "new terminal and directional splits ask for a shell before opening" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys, Clipboard.Sample("","") } {
+        let s = Session.open(1,.Empty)?
+        let a = input_app(move s)
+        let alt = vt.KeyMods { alt:true }
+        let split_button = side_button(a,.Choose(.Auto))
+        a.down(split_button.x+10,split_button.y+12)
+        assert a.mode == .Profiles(.Auto)
+        a.menu(.Normal)
+        assert a.handle_key(13,alt)
+        assert a.mode == .Profiles(.Auto)
+        a.menu(.Normal)
+        assert a.handle_key(82,alt)
+        assert a.mode == .Profiles(.Right)
+        let right = Action.Launch { profile:.Wsl,split:.Right }
+        assert entries(a.mode)[1].2 == right
+        a.menu(.Normal)
+        assert a.handle_key(68,alt)
+        assert a.mode == .Profiles(.Down)
+        let down = Action.Launch { profile:.PowerShell,split:.Down }
+        assert entries(a.mode)[0].2 == down
+        a.menu(.Menu)
+        a.choose(1)
+        assert a.mode == .Profiles(.Right)
+        assert a.handle_key(27,vt.KeyMods {})
+        assert a.mode == .Normal && a.windows[a.active].panes.len() == 1
+        a.shutdown()
+    }
+}
+
+test "floating title moves and bottom corner resizes the active terminal" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys, Clipboard.Sample("","") } {
+        let s = Session.open(1,.Empty)?
+        let a = input_app(move s)
+        a.action(.Float)
+        let start = a.windows[a.active].layout.area(1)
+        a.down(start.x+40,start.y+17)
+        a.motion(start.x+90,start.y+37)
+        a.up(start.x+90,start.y+37)
+        let moved = a.windows[a.active].layout.area(1)
+        assert moved.x == start.x+50 && moved.y == start.y+20
+        assert moved.w == start.w && moved.h == start.h
+        let x = moved.x+moved.w-2
+        let y = moved.y+moved.h-2
+        a.down(x,y)
+        a.motion(x+90,y+60)
+        a.up(x+90,y+60)
+        let resized = a.windows[a.active].layout.area(1)
+        assert resized.w == moved.w+90 && resized.h == moved.h+60
+        assert a.windows[a.active].panes[0].term.rows() == ((resized.h-FLOAT_BAR-2*PAD)/a.fonts.ch).to_u64()
+        assert a.windows[a.active].panes[0].term.cols() == ((resized.w-2*PAD)/a.fonts.cw).to_u64()
+        a.action(.Zoom)
+        assert a.windows[a.active].layout.content(1) == a.windows[a.active].layout.bounds.body(false)
+        assert a.windows[a.active].layout.float_drag(x,y,true).is_none()
+        a.action(.Zoom)
+        assert a.windows[a.active].layout.area(1) == resized
+        a.action(.Float)
+        assert a.windows[a.active].layout.content(1) == a.windows[a.active].layout.bounds.body(false)
+        a.shutdown()
+    }
+}
+
+// Explicit opt-in. These open interactive shells and may load user profiles.
+priv fn roundtrip(profile: Profile) -> bool needs { Pipe, Win, Clipboard, pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Process } {
+    let s = Session.open(1, profile) catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("spawn: $kind"); return false }
+    }
+    let a = input_app(move s)
+    a.action(.Float)
+    let frame = a.windows[a.active].layout.area(1)
+    let x = frame.x+frame.w-2
+    let y = frame.y+frame.h-2
+    a.down(x,y)
+    a.motion(x+80,y+40)
+    a.up(x+80,y+40)
+    let start = std.perf.now_ns()
+    let sent = false
+    let ok = false
+    while std.perf.now_ns() - start < 30000000000 {
+        let changed = a.windows[a.active].panes[0].poll()
+        if !sent && !a.windows[a.active].panes[0].term.format_plain(1).trim().is_empty() && std.perf.now_ns() - start > 1500000000 {
+            sent = a.handle_key(86,vt.KeyMods { ctrl:true }) && a.handle_key(13,vt.KeyMods {})
+        }
+        if sent && changed {
+            for row in 0..a.windows[a.active].panes[0].term.rows() {
+                if !a.windows[a.active].panes[0].term.row_text(row).starts_with("35483") { continue }
+                let body = a.windows[a.active].layout.content(1)
+                let col = body.x+PAD+2
+                let line = body.y+PAD+row.to_i32()*a.fonts.ch+2
+                a.down(col,line)
+                a.motion(col+4*a.fonts.cw,line)
+                a.up(col+4*a.fonts.cw,line)
+                let _ = a.handle_key(67,vt.KeyMods { ctrl:true })
+                ok = a.status == "Copied selection" && a.windows[a.active].panes[0].error.is_empty()
+                break
+            }
+            if ok { break }
+        }
+        if a.windows[a.active].panes[0].done { break }
+        if !changed { Pipe.sleep(15) }
+    }
+    if !ok { std.sys.Stdio.eprintln(a.windows[a.active].panes[0].term.format_plain(5)) }
+    a.shutdown()
+    ok
+}
+
+test "interactive Windows PowerShell paste and copy round trip" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, Pipe, Win, Clipboard.Sample("137*259","35483") } {
+        assert Profile.PowerShell.command().0 == "powershell.exe"
+        if std.sys.Env.var("BLOODMUX_LIVE") == .Some("1") { assert roundtrip(.PowerShell) }
+    }
+}
+
+test "interactive default WSL paste and copy round trip" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, Pipe, Win, Clipboard.Sample("echo $((137*259))","35483") } {
+        assert Profile.Wsl.command().0 == "wsl.exe"
+        if std.sys.Env.var("BLOODMUX_LIVE") == .Some("1") { assert roundtrip(.Wsl) }
+    }
+}
+
+test "workspace clicks, prefix shortcuts, profile selection and confirmation use the same actions" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys, Clipboard.Sample("Review","") } {
+        let first = Session.open(1,.Empty)?
+        let a = input_app(move first)
+        let add = side_button(a,.WorkspaceMenu(.NewWorkspace))
+        click_at(mut a,add.x+10,add.y+12)
+        assert a.mode == .NewWorkspace
+        assert a.handle_key(86,vt.KeyMods { ctrl:true })
+        let r = modal_box(a)
+        click_at(mut a,r.x+55,r.y+121)
+        assert a.mode == .Profiles(.Workspace) && a.draft == "Review" && a.windows.len() == 1
+        a.action(.Launch { profile:.Empty,split:.Workspace })
+        assert a.active == 1 && a.windows[1].name == "Review"
+        let ctrl = vt.KeyMods { ctrl:true }
+        let plain = vt.KeyMods {}
+        assert a.handle_key(66,ctrl) && a.handle_key(188,plain)
+        assert a.mode == .Rename
+        a.typed(82)
+        a.typed(50)
+        click_at(mut a,r.x+65,r.y+125)
+        assert a.windows[1].name == "R2"
+        assert a.handle_key(66,ctrl) && a.handle_key(48,plain)
+        assert a.active == 0
+        assert a.handle_key(66,ctrl) && a.handle_key(87,plain)
+        assert a.mode == .Windows
+        a.typed(114)
+        assert menu_items(a).len() == 1
+        assert a.handle_key(13,plain) && a.active == 1
+        assert a.handle_key(9,ctrl) && a.active == 0
+        assert a.handle_key(9,ctrl) && a.active == 1
+        a.begin_send()
+        assert a.mode == .Send && a.target == 1
+        assert a.handle_key(27,plain)
+        let tab = workspace_rows(a)[0].1
+        click_at(mut a,tab.x+20,tab.y+12)
+        assert a.active == 0
+        a.open(.Empty,true)
+        a.drag = .Move { id:3 }
+        let dst = workspace_rows(a)[1].1
+        a.up(dst.x+25,dst.y+8)
+        assert a.active == 1 && a.windows[1].layout.focus == 3 && a.windows[1].panes.len() == 2
+        assert a.handle_key(66,ctrl) && a.handle_key(55,vt.KeyMods { shift:true })
+        assert a.mode == .CloseWorkspace
+        click_at(mut a,r.x+210,r.y+122)
+        assert a.windows.len() == 2
+        a.menu(.CloseWorkspace)
+        click_at(mut a,r.x+60,r.y+122)
+        assert a.windows.len() == 1 && a.active == 0 && !a.quit
+        a.shutdown()
+    }
+}
+
+test "field caret blinks only in focus and resets immediately on input" {
+    provide { std.sys.Host, Win, std.os.Libc, pty.PtySys } {
+        let a = input_app(Session.open(1,.Empty)?)
+        a.menu(.Find)
+        assert a.editor.lit && a.draft.is_empty()
+        a.dirty = false
+        a.tick_caret(true,100,500)
+        a.tick_caret(true,500000099,500)
+        assert a.editor.lit && !a.dirty
+        a.tick_caret(true,500000100,500)
+        assert !a.editor.lit && a.dirty
+        a.typed(97)
+        assert a.editor.lit && a.editor.deadline == 0
+        a.tick_caret(false,600000000,500)
+        assert !a.editor.focused && !a.editor.lit
+        a.dirty = false
+        a.tick_caret(false,1200000000,500)
+        assert !a.dirty
+        a.tick_caret(true,1300000000,0xffffffff)
+        assert a.editor.lit && a.editor.focused && a.dirty
+        a.dirty = false
+        a.tick_caret(true,3500000000,0xffffffff)
+        assert a.editor.lit && !a.dirty
+        a.shutdown()
+    }
+}
+
+test "dragging in Find selects the query independently of the match or the grip" {
+    provide { std.sys.Host, Win, Clipboard.Sample("beta","beta"), std.os.Libc, pty.PtySys } {
+        let a = input_app(Session.open(1,.Empty)?)
+        a.windows[0].panes[0].term.feed_str("alpha beta alpha")
+        a.menu(.Find)
+        a.edit_draft("alpha beta")
+        let dock = find_box(a)
+        let r = field_box(a)
+        let x = r.x+field_padding(r)
+        let y = r.y+r.h/2
+        let cw = a.fonts.cw
+        a.down(x+10*cw,y)
+        assert a.drag is .Field
+        a.motion(x+8*cw,y)
+        a.up(x+6*cw,y)
+        assert a.drag is .None
+        assert a.editor.anchor == 10 && a.editor.caret == 6 && find_box(a) == dock
+        assert a.handle_key(67,vt.KeyMods { ctrl:true })
+        assert a.status.is_empty() && a.windows[0].panes[0].term.selected_text() == "alpha beta"
+        assert a.handle_key(88,vt.KeyMods { ctrl:true })
+        assert a.draft == "alpha " && a.editor.caret == 6
+        assert a.handle_key(86,vt.KeyMods { ctrl:true })
+        assert a.draft == "alpha beta"
+        a.down(x+5*cw,y)
+        a.motion(r.x+r.w+5,y+30)
+        a.up(r.x+r.w+5,y+30)
+        assert a.handle_key(46,vt.KeyMods {})
+        assert a.draft == "alpha" && a.find_count == 2 && a.editor.caret == 5
+        assert a.handle_key(46,vt.KeyMods {}) && a.draft == "alpha"
+        a.event(Message { code:0x203,wp:1,lp:screen_point(x+cw,y) })
+        assert a.handle_key(8,vt.KeyMods {}) && a.draft.is_empty() && a.find_count == 0
+        a.shutdown()
+    }
+}
+
+test "selected names, filters and long text support mouse and keyboard editing" {
+    provide { std.sys.Host, Win, Clipboard.Sample("",""), std.os.Libc, pty.PtySys } {
+        let a = input_app(Session.open(1,.Empty)?)
+        a.menu(.Rename)
+        assert !a.draft.is_empty() && a.editor.anchor == 0 && a.editor.caret == a.draft.len()
+        assert a.handle_key(46,vt.KeyMods {}) && a.draft.is_empty()
+        for mode in [Mode.Title,.Rename,.NewWorkspace,.Send,.Restore,.PreviewFile,.JobCommand,.Menu,.MoveTo,.Windows,.Jobs] {
+            a.menu(mode)
+            a.edit_draft("abXYcd")
+            let r = field_box(a)
+            let x = r.x+field_padding(r)
+            let y = r.y+r.h/2
+            a.down(x+2*a.fonts.cw,y)
+            a.up(x+4*a.fonts.cw,y)
+            a.typed(90)
+            assert a.draft == "abZcd" && a.editor.caret == 3
+            click_at(mut a,x+a.fonts.cw,y)
+            assert a.handle_key(46,vt.KeyMods {}) && a.draft == "aZcd"
+            assert a.handle_key(35,vt.KeyMods { shift:true })
+            assert a.handle_key(8,vt.KeyMods {}) && a.draft == "a"
+            assert a.handle_key(65,vt.KeyMods { ctrl:true })
+            assert a.handle_key(46,vt.KeyMods {}) && a.draft.is_empty()
+        }
+        a.menu(.JobCommand)
+        for _ in 0..15 { a.edit_draft("0123456789") }
+        assert a.editor.scroll > 0
+        let r = field_box(a)
+        a.down(r.x+r.w-field_padding(r)-2,r.y+15)
+        a.up(r.x-10,r.y+15)
+        assert a.editor.anchor == 150 && a.editor.caret == 0 && a.editor.scroll == 0
+        a.edit_draft("ok")
+        assert a.draft == "ok"
+        a.shutdown()
+    }
+}
+
+test "arrows and both delete keys respect grapheme boundaries" {
+    provide { std.sys.Host, Win, Clipboard.Sample("",""), std.os.Libc, pty.PtySys } {
+        let a = input_app(Session.open(1,.Empty)?)
+        a.menu(.Title)
+        a.edit_draft("Aé😀文Z")
+        assert a.handle_key(36,vt.KeyMods {})
+        assert a.handle_key(39,vt.KeyMods {})
+        assert a.handle_key(46,vt.KeyMods {}) && a.draft == "A😀文Z"
+        assert a.handle_key(39,vt.KeyMods { shift:true })
+        assert a.handle_key(46,vt.KeyMods {}) && a.draft == "A文Z"
+        assert a.handle_key(35,vt.KeyMods {})
+        assert a.handle_key(37,vt.KeyMods {})
+        assert a.handle_key(8,vt.KeyMods {}) && a.draft == "AZ"
+        a.shutdown()
+    }
+}
+
+test "double-click selects only the word under the pointer in Find, rename and filters" {
+    provide { std.sys.Host, Win, Clipboard.Sample("","build_log2"), std.os.Libc, pty.PtySys } {
+        let a = input_app(Session.open(1,.Empty)?)
+        for mode in [Mode.Find,.Title,.Rename,.Menu] {
+            a.menu(mode)
+            a.edit_draft("run build_log2.txt")
+            let r = field_box(a)
+            let y = r.y+r.h/2
+            // Hit the right half of the last character, just before the dot.
+            let x = r.x+field_padding(r)+14*a.fonts.cw-1
+            click_at(mut a,x,y)
+            assert a.editor.anchor == 14 && a.editor.caret == 14
+            a.event(Message { code:0x203,wp:1,lp:screen_point(x,y) })
+            a.event(Message { code:0x202,lp:screen_point(x,y) })
+            assert a.editor.anchor == 4 && a.editor.caret == 14
+            assert a.handle_key(67,vt.KeyMods { ctrl:true }) && a.status.is_empty()
+            a.edit_draft("new")
+            assert a.draft == "run new.txt"
+            assert a.handle_key(65,vt.KeyMods { ctrl:true })
+            assert a.editor.anchor == 0 && a.editor.caret == a.draft.len()
+        }
+        a.menu(.JobCommand)
+        for _ in 0..12 { a.edit_draft("command ") }
+        a.edit_draft("café 文")
+        assert a.editor.scroll > 0
+        let r = field_box(a)
+        let x = r.x+r.w-field_padding(r)-2-4*a.fonts.cw
+        a.event(Message { code:0x203,wp:1,lp:screen_point(x,r.y+15) })
+        assert a.draft[a.editor.anchor..a.editor.caret] == "café"
+        assert a.handle_key(46,vt.KeyMods {}) && a.draft.ends_with("command  文")
+        a.shutdown()
+    }
+}
+
+test "Ctrl arrows skip spaces and Ctrl Shift arrows extend and reverse at a fixed anchor" {
+    provide { std.sys.Host, Win, Clipboard.Sample("",""), std.os.Libc, pty.PtySys } {
+        let a = input_app(Session.open(1,.Empty)?)
+        let jump = vt.KeyMods { ctrl:true }
+        let extend = vt.KeyMods { ctrl:true,shift:true }
+        a.menu(.Title)
+        assert a.handle_key(39,jump) && a.handle_key(37,extend)
+        assert a.editor.anchor == 0 && a.editor.caret == 0
+        a.edit_draft("one  two three")
+        assert a.handle_key(37,jump) && a.editor.caret == 9 && a.editor.anchor == 9
+        assert a.handle_key(37,extend) && a.editor.caret == 5 && a.editor.anchor == 9
+        assert a.handle_key(37,extend) && a.editor.caret == 0 && a.editor.anchor == 9
+        assert a.handle_key(37,extend) && a.editor.caret == 0
+        assert a.handle_key(39,extend) && a.editor.caret == 5 && a.editor.anchor == 9
+        assert a.handle_key(39,extend) && a.editor.caret == 9 && a.editor.anchor == 9
+        assert a.handle_key(39,extend) && a.editor.caret == 14 && a.editor.anchor == 9
+        assert a.handle_key(39,extend) && a.editor.caret == 14
+        assert a.handle_key(46,vt.KeyMods {}) && a.draft == "one  two "
+        a.position_field(1,false)
+        assert a.handle_key(39,jump) && a.editor.caret == 5 && a.editor.anchor == 5
+        assert a.handle_key(39,jump) && a.editor.caret == 9
+        assert a.handle_key(37,jump) && a.editor.caret == 5
+        assert a.handle_key(37,jump) && a.editor.caret == 0
+        a.shutdown()
+    }
+}
+
+test "word navigation groups identifiers and keeps Unicode characters intact" {
+    let text = "  Δ_2.café　文😀"
+    let first = "  Δ_2".len()
+    let last = "  Δ_2.café　".len()
+    let emoji = "  Δ_2.café　文".len()
+    let at: u64 = 0
+    for next in [2u64,first,first+1,last,emoji,text.len()] {
+        assert field_word_step(text,at,false) == next
+        assert field_word_step(text,next,true) == at
+        at = next
+    }
+    assert field_word_step("   ",0,false) == 3 && field_word_step("   ",3,true) == 0
+}
+
+test "Ctrl F4 asks before closing only the focused pane and leaves F4 and Alt F4 distinct" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys, Clipboard.Sample("","") } {
+        let a = input_app(Session.open(1,.Empty)?)
+        a.open(.Empty,true)
+        let f4 = Message { code:0x100,wp:115 }
+        let ctrl = vt.KeyMods { ctrl:true }
+        assert a.key_down(f4,vt.KeyMods {},false) && a.mode == .Normal && !a.quit
+        assert a.key_down(f4,ctrl,false) && a.mode == .Close
+        assert a.windows[0].layout.focus == 2 && a.windows[0].panes.len() == 2 && !a.quit
+        assert a.handle_key(27,vt.KeyMods {}) && a.mode == .Normal
+        assert a.windows[0].panes.len() == 2 && a.windows[0].layout.focus == 2
+        assert a.key_down(f4,ctrl,false) && a.handle_key(13,vt.KeyMods {})
+        assert a.windows[0].panes.len() == 1 && a.windows[0].panes[0].id == 1 && !a.quit
+        assert a.key_down(f4,ctrl,false) && a.mode == .Close && !a.quit
+        assert a.handle_key(27,vt.KeyMods {}) && a.mode == .Normal
+        assert a.handle_key(87,vt.KeyMods { alt:true }) && a.mode == .Close
+        assert a.handle_key(27,vt.KeyMods {}) && a.mode == .Normal
+        assert a.key_down(Message { code:0x104,wp:115 },vt.KeyMods { alt:true },false) && a.quit
+        a.shutdown()
+    }
+}

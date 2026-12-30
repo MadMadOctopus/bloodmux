@@ -1,0 +1,113 @@
+namespace muxbench
+
+@derive(std.Json)
+pub struct Distribution {
+    median_ms: f64
+    p95_ms: f64
+    mean_ms: f64
+    max_ms: f64
+    raw_ms: Vec<f64>
+}
+
+priv fn distribution(raw: Vec<f64>) -> Distribution {
+    let sorted = raw.clone()
+    std.perf.stats.sort_f64(mut sorted)
+    let sum: f64 = 0.0
+    for x in sorted { sum += x }
+    Distribution {
+        median_ms:std.perf.stats.median_sorted(sorted)
+        p95_ms:std.perf.stats.quantile_sorted(sorted,0.95)
+        mean_ms:sum/sorted.len().to_f64()
+        max_ms:sorted[sorted.len()-1]
+        raw_ms:raw.clone()
+    }
+}
+
+priv fn elapsed(start: u64, end: u64) -> f64 { (end-start).to_f64()/1000000.0 }
+
+@derive(Copy, std.Json)
+pub struct Sample {
+    offset_ms: f64
+    cpu_100ns: u64
+    working_set_bytes: u64
+    private_bytes: u64
+}
+
+@derive(std.Json)
+pub struct Phase {
+    elapsed_ms: f64
+    cpu_ms: f64
+    cpu_pct_machine: f64
+    cpu_pct_one_core: f64
+    mean_working_set_mib: f64
+    peak_working_set_mib: f64
+    mean_private_mib: f64
+    peak_private_mib: f64
+    samples: Vec<Sample>
+}
+
+priv fn summarize(samples: Vec<Sample>, cores: u64) -> Phase {
+    let first = samples[0]
+    let last = samples[samples.len()-1]
+    let cpu = (last.cpu_100ns-first.cpu_100ns).to_f64()/10000.0
+    let duration = last.offset_ms-first.offset_ms
+    let pct = 100.0*cpu/duration
+    let sum_ws: u64 = 0
+    let sum_private: u64 = 0
+    let peak_ws: u64 = 0
+    let peak_private: u64 = 0
+    for s in samples {
+        sum_ws += s.working_set_bytes
+        sum_private += s.private_bytes
+        peak_ws = std.num.max(peak_ws,s.working_set_bytes)
+        peak_private = std.num.max(peak_private,s.private_bytes)
+    }
+    let denom = 1048576.0*samples.len().to_f64()
+    Phase {
+        elapsed_ms:duration, cpu_ms:cpu, cpu_pct_machine:pct/cores.to_f64(), cpu_pct_one_core:pct
+        mean_working_set_mib:sum_ws.to_f64()/denom, peak_working_set_mib:peak_ws.to_f64()/1048576.0
+        mean_private_mib:sum_private.to_f64()/denom, peak_private_mib:peak_private.to_f64()/1048576.0
+        samples:samples.clone()
+    }
+}
+
+// Sample the owning UI process every 250 ms. Keep the real interval and CPU
+// deltas so timer granularity and missed target deadlines remain observable.
+priv fn measure(handle: u64, hwnd: u64, cores: u64, g: Vec<u64>, active: bool) -> Option<Phase> needs { Native } {
+    let samples: Vec<Sample> = []
+    let start = std.perf.now_ns()
+    for i in 0..161 {
+        let target = start+i*250000000
+        let now = std.perf.now_ns()
+        let wait_ms = if target > now { ((target-now+999999)/1000000).to_u32() } else { 0 }
+        let finished = if active { Native.wait(g[SENT],wait_ms) == 0 }
+            else { sleep_until(target); i == 40 }
+        if Native.visible(hwnd) == 0 || Native.minimized(hwnd) != 0 { return .None }
+        let created: u64 = 0
+        let ended: u64 = 0
+        let kernel: u64 = 0
+        let user: u64 = 0
+        let mem = Memory {}
+        if Native.times(handle,mut created,mut ended,mut kernel,mut user) == 0 { return .None }
+        if Native.memory(handle,mut mem,80) == 0 { return .None }
+        samples.push(Sample { offset_ms:elapsed(start,std.perf.now_ns()),cpu_100ns:kernel+user,
+            working_set_bytes:mem.resident,private_bytes:mem.private_bytes })
+        if finished && i > 0 { return .Some(summarize(samples,cores)) }
+        if active && i == 0 && Native.signal(g[GO]) == 0 { return .None }
+    }
+    .None
+}
+
+test "CPU normalization and resident versus private memory" {
+    let s = summarize([
+        Sample {offset_ms:0.0,cpu_100ns:100,working_set_bytes:1048576,private_bytes:3145728},
+        Sample {offset_ms:1000.0,cpu_100ns:5000100,working_set_bytes:3145728,private_bytes:5242880}
+    ],4)
+    assert s.cpu_pct_machine == 12.5 && s.cpu_pct_one_core == 50.0
+    assert s.mean_working_set_mib == 2.0 && s.peak_working_set_mib == 3.0
+    assert s.mean_private_mib == 4.0 && s.peak_private_mib == 5.0
+    let d = distribution([5.0,1.0,2.0,3.0,4.0])
+    assert d.median_ms == 3.0 && d.mean_ms == 3.0 && d.max_ms == 5.0
+    assert d.p95_ms > 4.79 && d.p95_ms < 4.81
+    assert d.raw_ms[0] == 5.0
+}

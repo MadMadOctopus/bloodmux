@@ -1,0 +1,81 @@
+namespace bloodmux
+
+priv fn key_event(scan: u32, mods: u32) -> Vec<u32> {
+    let event = Vec.filled<u32>(16,0)
+    event[0] = 0x300
+    event[4] = scan
+    event[6] = mods
+    event
+}
+
+test "Linux desktop mouse selection, clipboard, search, UTF-8, frame and resize" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Win, Direct, Clipboard.Live, std.os.Libc, pty.PtySys } {
+            // Never replace the user's clipboard. Use SDL's private dummy driver.
+            if std.sys.Env.var("SDL_VIDEODRIVER") != .Some("dummy") { return }
+            assert Win.init(0x20) == 0
+            defer { Win.quit() }
+            let hwnd = Win.create("Bloodmux test\x00",0,0,1040,640,0x24)
+            assert hwnd != 0
+            let a = app_start("demo","Build",hwnd,make_fonts(),Session.open(1,.Empty)?)
+            a.update_size(1040,640)
+            a.windows[0].panes[0].term.feed_str("Build completed\r\n12 tests passed")
+            a.open(.Empty,true)
+            a.windows[0].panes[1].term.feed_str("alpha beta\r\nalpha café")
+            let body = a.windows[0].layout.content(2)
+            let consumed = false
+            let event = Vec.filled<u32>(16,0)
+            event[0] = 0x401
+            event[4] = 1
+            event[5] = (body.x+PAD+1).to_u32()
+            event[6] = (body.y+PAD+1).to_u32()
+            a.linux_event(event,mut consumed)
+            event[0] = 0x400
+            event[5] += (4*a.fonts.cw).to_u32()
+            a.linux_event(event,mut consumed)
+            event[0] = 0x402
+            a.linux_event(event,mut consumed)
+            assert a.windows[0].panes[1].term.selected_text() == "alpha"
+            a.linux_event(key_event(6,64),mut consumed)
+            assert consumed && Clipboard.read(hwnd) == "alpha"
+            a.linux_event(key_event(9,65),mut consumed)
+            assert a.mode == .Find
+            a.linux_event(key_event(25,64),mut consumed)
+            assert a.draft == "alpha" && a.find_count == 2
+            let dc = Canvas { fonts:a.fonts }
+            assert dc.size(a.w,a.h)
+            render(mut a,mut dc)
+            assert dc.present(hwnd)
+            if std.sys.Env.var("BLOODMUX_TEST_FRAME") is .Some(file) {
+                assert Direct.png(dc.surface,"$file\x00") == 0
+            }
+            a.linux_event(key_event(4,64),mut consumed)
+            a.linux_event(key_event(6,0),mut consumed)
+            event[0] = 0x303
+            event[3] = 0xc3666163
+            event[4] = 0xa9
+            a.linux_event(event,mut consumed)
+            assert a.draft == "café" && a.find_count == 1
+            a.linux_event(key_event(41,0),mut consumed)
+            let before = a.windows[0].panes[1].term.cols()
+            a.update_size(820,500)
+            assert a.windows[0].panes[1].term.cols() < before
+            assert dc.size(a.w,a.h)
+            render(mut a,mut dc)
+            a.linux_event(key_event(61,64),mut consumed)
+            assert a.mode == .Close
+            dc.release()
+            a.shutdown()
+        }
+    }
+}
+
+test "Linux shell paths and OSC 7 reports use POSIX directories" {
+    assert shell_profile("bash") == .Some(.Bash) && shell_profile("/bin/sh") == .Some(.Sh)
+    assert shell_profile("powershell").is_none()
+    assert reported_dir(.Bash,"file://localhost/tmp/my%20project") == "/tmp/my project"
+    assert local_file_path("/tmp/my project","../notes.md") == "/tmp/notes.md"
+    assert inherited_dir(.Bash,.Sh,"/tmp/my project") == "/tmp/my project"
+    assert inherited_dir(.Bash,.Sh,"relative").is_empty()
+    assert signed_coord(4294967292) == -4
+}

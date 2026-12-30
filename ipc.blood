@@ -1,0 +1,155 @@
+namespace bloodmux
+
+priv const CAP: u32 = 262144
+priv const INVALID: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@repr(C)
+@derive(Copy)
+pub struct Security {
+    length: u32 = 24
+    descriptor: u64
+    inherit: i32 = 0
+}
+
+@derive(Copy)
+@repr(transparent)
+pub struct Handle { priv raw: u64 }
+
+pub extern service Pipe {
+    fn acl(@ptr sddl: [u16], rev: u32, mut p: u64, size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+    fn free(p: u64) -> u64 = "LocalFree"
+    fn create(@ptr path: [u16], mode: u32, flags: u32, max: u32, out_size: u32, in_size: u32, timeout: u32, sa: Security) -> u64 = "CreateNamedPipeW"
+    fn connect(h: u64, ov: u64) -> i32 = "ConnectNamedPipe"
+    fn disconnect(h: u64) -> i32 = "DisconnectNamedPipe"
+    fn close(h: u64) -> i32 = "CloseHandle"
+    fn err() -> u32 = "GetLastError"
+    fn read(h: Handle, @ptr mut data: [u8], n: u32, mut count: u32, ov: Option<Handle>) -> i32 = "ReadFile"
+    fn write(h: Handle, @ptr data: [u8], n: u32, mut count: u32, ov: Option<Handle>) -> i32 = "WriteFile"
+    fn peek(h: u64, buf: Option<Handle>, len: u32, n: Option<Handle>, mut avail: u32, left: Option<Handle>) -> i32 = "PeekNamedPipe"
+    fn call(@ptr path: [u16], @ptr request: [u8], size: u32, @ptr mut reply: [u8], cap: u32, mut n: u32, wait: u32) -> i32 = "CallNamedPipeW"
+    fn module(h: u64, @ptr mut name: [u16], n: u32) -> u32 = "GetModuleFileNameW"
+    fn env(@ptr key: [u16], @ptr val: [u16]) -> i32 = "SetEnvironmentVariableW"
+    fn detach() -> i32 = "FreeConsole"
+    fn sleep(ms: u32) = "Sleep"
+    fn first(@ptr mask: [u16], @ptr mut data: [u16]) -> u64 = "FindFirstFileW"
+    fn next(h: u64, @ptr mut data: [u16]) -> i32 = "FindNextFileW"
+    fn end(h: u64) -> i32 = "FindClose"
+}
+
+// WIN32_FIND_DATAW has 44 bytes before cFileName[260]. Enumerate only
+// Bloodmux endpoints and ask each reachable server for its own status.
+priv fn sessions() -> str needs { Pipe } {
+    let data = Vec.filled<u16>(296,0)
+    let h = Pipe.first(pipe_path("*"),mut data)
+    if h == INVALID { return "!no sessions" }
+    defer { let _ = Pipe.end(h) }
+    let out = "+"
+    loop {
+        let file = std.sys.utf16_slice_to_utf8(data[22..282]) ?? ""
+        if file.starts_with("Bloodmux-") {
+            let name = file[9..file.len()]
+            let reply = request(name,["list-sessions"])
+            if reply.starts_with("+") { out.push(reply[1..reply.len()]) }
+        }
+        if Pipe.next(h,mut data) == 0 { break }
+    }
+    if out == "+" { "!no sessions" } else { out }
+}
+
+priv fn pipe_path(name: str) -> Vec<u16> {
+    std.sys.utf8_to_utf16_nul("\\\\.\\pipe\\Bloodmux-$name")
+}
+
+pub struct Server {
+    h: u64
+    pending: bool = false
+    since: u64 = 0
+    buf: Vec<u8>
+    pages: ReplyPages = ReplyPages {}
+}
+
+pub fn Server.listen(name: str) -> Option<Server> needs { Pipe } {
+    if !valid_name(name) { return .None }
+    let ptr: u64 = 0
+    if Pipe.acl(std.sys.utf8_to_utf16_nul("D:P(A;;GA;;;OW)"),1,mut ptr,0) == 0 { return .None }
+    // Duplex, first instance only, local clients, nonblocking message mode.
+    let h = Pipe.create(pipe_path(name),0x80003,0xF,1,CAP,CAP,1000,Security { descriptor: ptr })
+    let _ = Pipe.free(ptr)
+    if h == INVALID { .None } else { .Some(Server { h, buf: [] }) }
+}
+
+pub fn Server.receive(mut s: Server) -> Option<str> needs { Pipe } {
+    let h = s.h
+    if s.pending {
+        let avail: u32 = 0
+        if Pipe.peek(h,.None,0,.None,mut avail,.None) != 0 && std.perf.now_ns()-s.since < 5000000000 {
+            return .None
+        }
+        let _ = Pipe.disconnect(h)
+        s.pending = false
+        s.since = 0
+    }
+    if Pipe.connect(h,0) == 0 {
+        let err = Pipe.err()
+        if err == 536 { return .None }
+        if err != 535 { let _ = Pipe.disconnect(h); return .None }
+    }
+    if s.since == 0 { s.since = std.perf.now_ns() }
+    // A typical CLI command is a few dozen bytes. Grow only when needed,
+    // keeping the original protocol limit for large sends and pipe data.
+    let available: u32 = 0
+    let connected = Pipe.peek(h,.None,0,.None,mut available,.None) != 0
+    if connected && available == 0 && std.perf.now_ns()-s.since <= 2000000000 { return .None }
+    if !connected || available == 0 || available > CAP {
+        let _ = Pipe.disconnect(h)
+        s.since = 0
+        return .None
+    }
+    if s.buf.len() < available.to_u64() { s.buf.resize_u8(available.to_u64(),0) }
+    let n: u32 = 0
+    if Pipe.read(Handle { raw: h },mut s.buf,available,mut n,.None) == 0 {
+        if Pipe.err() != 232 || std.perf.now_ns()-s.since > 2000000000 {
+            let _ = Pipe.disconnect(h)
+            s.since = 0
+        }
+        return .None
+    }
+    s.pending = true
+    let message = std.text.from_utf8_slice(s.buf[0..n.to_u64()]) ?? ""
+    if s.buf.len() > 16384 { s.buf = [] }
+    .Some(message)
+}
+
+pub fn Server.reply(s: Server, msg: str) needs { Pipe } {
+    let data = if msg.len() <= CAP.to_u64() { msg.clone() } else { "!response too large" }
+    let n: u32 = 0
+    let _ = Pipe.write(Handle { raw: s.h },data,data.len().to_u32(),mut n,.None)
+}
+
+priv fn packet(name: str, data: str) -> str needs { Pipe } {
+    if data.len() > CAP.to_u64() { return "!command too long" }
+    let buf = Vec.filled<u8>(CAP.to_u64(),0)
+    let n: u32 = 0
+    for _ in 0..4 {
+        if Pipe.call(pipe_path(name),data,data.len().to_u32(),mut buf,CAP,mut n,1500) != 0 {
+            return std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? "!invalid reply"
+        }
+        let err = Pipe.err()
+        if err != 231 { return "!cannot reach session $name (Windows error $err)" }
+        Pipe.sleep(10)
+    }
+    "!session $name is busy"
+}
+
+priv fn exe_path() -> str needs { Pipe } {
+    let buf = Vec.filled<u16>(32768,0)
+    let n = Pipe.module(0,mut buf,32768)
+    if n == 0 || n >= 32768 { return "" }
+    std.sys.utf16_slice_to_utf8(buf) ?? ""
+}
+
+priv fn put_env(key: str, val: str) needs { Pipe } {
+    let _ = Pipe.env(std.sys.utf8_to_utf16_nul(key),std.sys.utf8_to_utf16_nul(val))
+}
+
+priv fn sleep_ms(ms: u32) needs { Pipe } { Pipe.sleep(ms) }

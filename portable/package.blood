@@ -1,0 +1,6 @@
+Package {
+    name: "muxsuite"
+    version: "1.0.0"
+    entry: "muxsuite.main"
+    windows: Windows { product: "Bloodmux Portable", description: "Bloodmux benchmark launcher" }
+}

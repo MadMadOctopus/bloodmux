@@ -1,0 +1,145 @@
+namespace bloodmux
+
+priv fn bgr(rgb: u32) -> u32 {
+    ((rgb & 255)<<16) | (rgb & 65280) | ((rgb>>16)&255)
+}
+
+priv fn fill(dc: Canvas, r: Rect, color: u32) needs { Win, std.Unsafe, Direct } {
+    if r.w <= 0 || r.h <= 0 { return }
+    if dc.target != 0 { gpu_rect(dc,r,color,0); return }
+    let brush = Win.brush(bgr(color))
+    let _ = Win.fill(dc.gdi,BoxPx { left:r.x,top:r.y,right:r.x+r.w,bottom:r.y+r.h },brush)
+    let _ = Win.delete(brush)
+}
+
+priv fn card(dc: Canvas, r: Rect, color: u32, corner: i32) needs { Win, std.Unsafe, Direct } {
+    if r.w <= 0 || r.h <= 0 { return }
+    if dc.target != 0 { gpu_rect(dc,r,color,corner); return }
+    let brush = Win.brush(bgr(color))
+    let old = Win.select(dc.gdi,brush)
+    let _ = Win.rounded(dc.gdi,r.x,r.y,r.x+r.w+1,r.y+r.h+1,corner,corner)
+    let _ = Win.select(dc.gdi,old)
+    let _ = Win.delete(brush)
+}
+
+priv fn label(mut dc: Canvas, face: u64, x: i32, y: i32, color: u32, text: str) needs { Win, std.Unsafe, Direct } {
+    if text.is_empty() { return }
+    if dc.target != 0 { gpu_text(mut dc,face,x,y,color,text); return }
+    let buf = std.utf16.utf8_to_utf16(text)
+    let _ = Win.select(dc.gdi,face)
+    let _ = Win.ink(dc.gdi,bgr(color))
+    let _ = Win.print(dc.gdi,x,y,buf,buf.len().to_i32())
+}
+
+priv fn clip_to(dc: Canvas, r: Rect) needs { Win, std.Unsafe, Direct } {
+    if dc.target != 0 { gpu_clip(dc,r); return }
+    let _ = Win.save(dc.gdi)
+    let _ = Win.clip(dc.gdi,r.x,r.y,r.x+r.w,r.y+r.h)
+}
+
+priv fn pop_clip(dc: Canvas) needs { Win, std.Unsafe, Direct } {
+    if dc.target != 0 { gpu_pop(dc) }
+    else { let _ = Win.restore(dc.gdi,-1) }
+}
+
+priv fn text_extent(mut dc: Canvas, face: u64, text: str) -> Extent needs { Win, std.Unsafe, Direct } {
+    if dc.target != 0 { return gpu_extent(mut dc,face,text) }
+    let units = std.utf16.utf8_to_utf16(text)
+    let size = Extent {}
+    let _ = Win.select(dc.gdi,face)
+    let _ = Win.measure(dc.gdi,units,units.len().to_i32(),mut size)
+    size
+}
+
+priv fn font(face: str, size: i32, weight: i32) -> u64 needs { Win } {
+    Win.font(-size,0,0,0,weight,0,0,0,1,0,0,5,0,std.sys.utf8_to_utf16_nul(face))
+}
+
+priv fn make_fonts(hwnd: u64) -> Fonts needs { Win } {
+    let regular = font("Consolas",17,400)
+    let dc = Win.dc(hwnd)
+    let old = Win.select(dc,regular)
+    let e = Extent {}
+    let _ = Win.measure(dc,[77],1,mut e)
+    let _ = Win.select(dc,old)
+    let _ = Win.release_dc(hwnd,dc)
+    Fonts { regular, bold: font("Consolas",17,700), label: font("Segoe UI",14,500),
+        heading: font("Segoe UI",15,650), cw: std.num.max(6,e.w), ch: std.num.max(16,e.h+1) }
+}
+
+// Default mode paints real terminal content before the graphics driver
+// starts. Keep painting changes until the worker publishes its target.
+priv fn paint_visible(mut a: App, mut dc: Canvas, backend: str, mut jobs: Vec<std.sys.Thread<u64>>) -> bool
+    needs { Win, std.Unsafe, Direct, std.sys.Threads } {
+    if backend != "gpu" && backend != "gdi" && (a.renderer == "pending" || !jobs.is_empty()) {
+        if !paint_gdi(mut a) { return false }
+        if a.renderer == "pending" {
+            a.renderer = "gdi-starting"
+            start_target(mut dc,a.hwnd,a.w,a.h,mut jobs)
+            if jobs.is_empty() { a.dirty = true }
+        }
+        return true
+    }
+    paint(mut a,mut dc,backend)
+}
+
+priv fn suspend_graphics(mut a: App, mut dc: Canvas) needs { std.Unsafe, Direct } {
+    close_graphics(mut dc)
+    dc = Canvas { fonts:a.fonts }
+    for window in mut a.windows {
+        for pane in mut window.panes { pane.frame = vt.Snapshot.empty() }
+    }
+    a.renderer = "pending"
+    a.dirty = true
+}
+
+// Only the visible HWND gets a target. Keep DirectWrite layouts across
+// frames and target loss. A hardware-only run must never measure GDI.
+priv fn paint(mut a: App, mut dc: Canvas, backend: str) -> bool needs { Win, std.Unsafe, Direct } {
+    if backend != "gdi" && a.renderer != "gdi-fallback" {
+        if dc.factory != 0 || setup_graphics(mut dc) {
+            for _ in 0..2 {
+                if begin_graphics(mut dc,a.hwnd,a.w,a.h) {
+                    render(mut a,mut dc)
+                    if end_graphics(dc) {
+                        if a.renderer != "direct2d-hardware" { a.renderer = "direct2d-hardware" }
+                        return true
+                    }
+                }
+                // EndDraw may report D2DERR_RECREATE_TARGET after device loss.
+                drop_target(mut dc)
+            }
+        }
+        close_graphics(mut dc)
+        if backend == "gpu" { return false }
+        a.renderer = "gdi-fallback"
+        a.status = "GPU unavailable · using GDI"
+    }
+    if backend == "gdi" && a.renderer != "gdi" { a.renderer = "gdi" }
+    paint_gdi(mut a)
+}
+
+priv fn paint_gdi(mut a: App) -> bool needs { Win, std.Unsafe, Direct } {
+    let window = Win.dc(a.hwnd)
+    if window == 0 { return false }
+    defer { let _ = Win.release_dc(a.hwnd,window) }
+    let mem = Win.buffer(window)
+    if mem == 0 { return false }
+    defer { let _ = Win.delete_dc(mem) }
+    let bmp = Win.bitmap(window,a.w,a.h)
+    if bmp == 0 { return false }
+    defer { let _ = Win.delete(bmp) }
+    let old = Win.select(mem,bmp)
+    let dc = Canvas { fonts:a.fonts,gdi:mem }
+    render(mut a,mut dc)
+    let ok = Win.blit(window,0,0,a.w,a.h,mem,0,0,0x00CC0020)
+    let _ = Win.select(mem,old)
+    ok != 0
+}
+
+priv fn prepare_frame(dc: Canvas) needs { Win } {
+    if dc.target == 0 {
+        let _ = Win.select(dc.gdi,Win.stock(8))
+        let _ = Win.transparent(dc.gdi,1)
+    }
+}

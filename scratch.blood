@@ -1,0 +1,104 @@
+namespace bloodmux
+
+// The overlay owns a single independent PTY. Never insert it into a workspace's
+// split tree, tab order, pane count or saved layout.
+priv fn scratch_box(a: App) -> Rect {
+    let left = sidebar_width(a)
+    let width = std.num.max(0,a.w-left)
+    let height = std.num.max(0,a.h-FOOT)
+    let w = std.num.min(1090,width*9/10)
+    let h = std.num.min(620,height*3/4)
+    Rect { x:left+(width-w)/2,y:(height-h)/2,w,h }
+}
+
+priv fn scratch_hide(r: Rect) -> Rect {
+    Rect { x:r.x+r.w-113,y:r.y+6,w:105,h:25 }
+}
+
+pub fn App.resize_scratch(mut a: App) needs { pty.PtySys } {
+    if a.scratch.is_empty() { return }
+    let body = scratch_box(a).body(false)
+    a.scratch[0].resize(body,a.fonts.cw,a.fonts.ch)
+}
+
+pub fn App.toggle_scratch(mut a: App, profile: Profile) -> str needs { pty.PtySys, std.os.Libc } {
+    if a.mode == .Scratch {
+        a.reset_input()
+        return "+"
+    }
+    if !a.scratch.is_empty() && a.scratch[0].done {
+        let old = a.scratch.pop() ?? return "!Scratchpad unavailable"
+        old.stop()
+    }
+    if a.scratch.is_empty() {
+        let s = open_related(a.next_id,profile,"",a.windows[a.active].panes[a.current()],a.launch_dir) catch {
+            std.sys.IoError { kind,.. } => { let msg = launch_error(profile,kind,""); return "!$msg" }
+        }
+        a.next_id += 1
+        a.scratch.push(move s)
+    }
+    a.resize_scratch()
+    a.menu(.Scratch)
+    "+"
+}
+
+pub fn App.scratch_copy(mut a: App) needs { Clipboard } {
+    let text = a.scratch[0].term.selected_text()
+    if !text.is_empty() && Clipboard.write(a.hwnd,text) {
+        a.scratch[0].term.clear_selection()
+        a.status = "Copied scratchpad selection"
+    }
+    a.dirty = true
+}
+
+pub fn App.scratch_key(mut a: App, vk: u64, mods: vt.KeyMods) -> bool needs { Clipboard, pty.PtySys, std.os.Libc } {
+    if mods.alt && vk == 115 { a.quit = true; return true }
+    if mods.alt && vk == 83 { a.reset_input(); return true }
+    if mods.ctrl && vk == 67 {
+        if mods.shift || a.scratch[0].term.selection().is_some() { a.scratch_copy() }
+        else { a.scratch[0].send("\x03") }
+        return true
+    }
+    if (mods.ctrl && vk == 86) || (mods.shift && vk == 45) {
+        let text = Clipboard.read(a.hwnd)
+        if !safe_line(text) { a.menu(.ScratchPaste); a.draft = text }
+        else { a.scratch[0].paste(text,false) }
+        return true
+    }
+    if mods.shift && (vk == 33 || vk == 34) {
+        a.scratch[0].term.scroll(if vk == 33 { .PageUp } else { .PageDown })
+        return true
+    }
+    if a.scratch[0].done && vk == 13 {
+        let old = a.scratch.pop() ?? return true
+        old.stop()
+        a.reset_input()
+        return true
+    }
+    if key_name(vk) is .Some(key) {
+        let data = a.scratch[0].term.encode_key(vt.KeyEvent { key,mods },.None)
+        a.scratch[0].send(data.view_of())
+        return true
+    }
+    false
+}
+
+priv fn paint_scratch(mut dc: Canvas, mut a: App) needs { Win, std.Unsafe, Direct } {
+    let r = scratch_box(a)
+    if r.w < 24 || r.h < TAB_BAR { return }
+    let f = dc.fonts
+    let accent = a.prefs.accent
+    let focus = a.mode == .Scratch
+    card(dc,r.inset(-6),BG,17)
+    paint_term(mut dc,mut a.scratch[0],r,true,false,accent,focus)
+    let hide = scratch_hide(r)
+    let title = "Scratchpad   ·   ${a.scratch[0].profile.name()}"
+    if hide.x > r.x+20 {
+        clip_to(dc,Rect { x:r.x+12,y:r.y,w:hide.x-r.x-18,h:TAB_BAR })
+        label(mut dc,f.heading,r.x+14,r.y+8,MINT,title)
+        pop_clip(dc)
+    }
+    card(dc,hide,if hide.has(a.mx,a.my) { ACTIVE } else { EDGE },7)
+    label(mut dc,f.label,hide.x+12,hide.y+3,TEXT,"Hide   Alt+S")
+    fill(dc,Rect { x:r.x+3,y:r.y+TAB_BAR-1,w:r.w-6,h:1 },EDGE)
+}

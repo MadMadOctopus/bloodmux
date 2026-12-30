@@ -1,0 +1,93 @@
+namespace bloodmux
+
+priv const BG: u32 = 0x0f1216
+priv const PANEL: u32 = 0x191d23
+priv const EDGE: u32 = 0x353c46
+priv const TEXT: u32 = 0xe0e6ee
+priv const DIM: u32 = 0x99a6b8
+priv const GREEN: u32 = 0x51e6bc
+priv const MINT: u32 = 0x82f0d2
+priv const ACTIVE: u32 = 0x173a35
+
+priv fn vt_rgb(t: vt.Terminal, c: vt.Color, fallback: u32) -> u32 {
+    match c {
+        .Default => fallback
+        .Indexed(n) => {
+            let rgb = t.palette_color(.Palette(n))
+            rgb.r.to_u32()*65536 + rgb.g.to_u32()*256 + rgb.b.to_u32()
+        }
+        .Rgb { r,g,b } => r.to_u32()*65536+g.to_u32()*256+b.to_u32()
+    }
+}
+
+priv fn paint_selection(dc: Canvas, s: Session, r: Rect, f: Fonts, row: u64) needs { Win, std.Unsafe, Direct } {
+    let .Some(sel) = s.term.selection() else { return }
+    let (start,end) = sel.ordered()
+    let abs = s.term.scrollback_len()-s.term.viewport_offset()+row
+    if abs < start.abs_row || abs > end.abs_row { return }
+    let x = if abs == start.abs_row { start.col.to_i32() } else { 0 }
+    let right = if abs == end.abs_row { end.col.to_i32()+1 } else { s.term.cols().to_i32() }
+    fill(dc,Rect { x:r.x+x*f.cw, y:r.y+row.to_i32()*f.ch, w:(right-x)*f.cw, h:f.ch },0x355271)
+}
+
+priv fn paint_term(mut dc: Canvas, mut s: Session, area: Rect, active: bool, floating: bool, accent: u32, show_cursor: bool) needs { Win, std.Unsafe, Direct } {
+    if area.w < 12 || area.h < 12 { return }
+    // The canvas owns the backend-specific drawing handles.
+    let f = dc.fonts
+    if floating { card(dc,area.inset(-5),BG,17) }
+    card(dc,area,if active { accent } else { EDGE },14)
+    card(dc,area.inset(if active { 2 } else { 1 }),PANEL,12)
+    let body = area.body(floating)
+    if body.h < 10 { return }
+    let r = body.inset(PAD)
+    clip_to(dc,body.inset(4))
+    s.term.snapshot_into(mut s.frame)
+    s.term.clear_dirty()
+    for i in 0..s.frame.rows.len() {
+        let row = s.frame.rows[i]
+        let y = r.y+i.to_i32()*f.ch
+        for span in row.bg_spans {
+            let x = r.x+span.start_col.to_i32()*f.cw
+            let w = (span.end_col-span.start_col).to_i32()*f.cw
+            fill(dc,Rect { x,y,w,h:f.ch },vt_rgb(s.term,span.color,PANEL))
+        }
+        paint_selection(dc,s,r,f,i)
+        for run in row.runs {
+            let attrs = run.style.attrs
+            if (attrs & vt.ATTR_HIDDEN) != 0 { continue }
+            let x = r.x+run.start_col.to_i32()*f.cw
+            let w = (run.end_col-run.start_col).to_i32()*f.cw
+            let color = vt_rgb(s.term,run.style.fg(),TEXT)
+            if (attrs & vt.ATTR_REVERSE) != 0 {
+                fill(dc,Rect { x,y,w,h:f.ch },color)
+                color = vt_rgb(s.term,run.style.bg(),PANEL)
+            }
+            let face = if (attrs & vt.ATTR_BOLD) != 0 { f.bold } else { f.regular }
+            label(mut dc,face,x,y,color,run.text)
+            if !(run.style.underline is .None) { fill(dc,Rect {x,y:y+f.ch-2,w,h:1},color) }
+        }
+    }
+    if !s.done {
+        if show_cursor && s.frame.cursor is .Visible { row,col,.. } {
+            let x = r.x+col.to_i32()*f.cw
+            let y = r.y+row.to_i32()*f.ch
+            if active { fill(dc,Rect { x,y,w:2,h:f.ch-1 },MINT) }
+            else { fill(dc,Rect { x,y:y+f.ch-2,w:f.cw,h:1 },DIM) }
+        }
+    } else {
+        label(mut dc,f.heading,r.x,r.y+r.h-21,MINT,"Session ended   ·   Enter to close")
+    }
+    if s.term.viewport_offset() > 0 {
+        let offset = s.term.viewport_offset()
+        label(mut dc,f.label,r.x+r.w-120,r.y,MINT,"↑  $offset lines")
+    }
+    pop_clip(dc)
+    if floating && area.w >= 24 && area.h >= FLOAT_BAR+24 {
+        let corner = if active { MINT } else { DIM }
+        for i in 0..3 {
+            let n = i.to_i32()*4
+            fill(dc,Rect { x:area.x+area.w-8-n,y:area.y+area.h-8,w:2,h:2 },corner)
+            fill(dc,Rect { x:area.x+area.w-8,y:area.y+area.h-8-n,w:2,h:2 },corner)
+        }
+    }
+}

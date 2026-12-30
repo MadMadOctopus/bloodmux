@@ -1,0 +1,37 @@
+Package {
+    name: "bloodmux"
+    version: "0.5.3"
+    entry: "bloodmux.main"
+    windows: Windows { icon: "bloodmux.ico", product: "Bloodmux", description: "Bloodmux" }
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "LoadLibraryExW", "FreeLibrary",
+            "CreateWindowExW", "ShowWindow", "IsWindow", "IsIconic", "DestroyWindow",
+            "GetModuleHandleW", "GetProcAddress", "RegisterClassW",
+            "DwmSetWindowAttribute", "GetClientRect", "PeekMessageW", "TranslateMessage",
+            "DispatchMessageW", "MsgWaitForMultipleObjectsEx", "GetKeyState", "SetCapture",
+            "ShellExecuteW", "GetFocus", "GetForegroundWindow", "GetCaretBlinkTime",
+            "ReleaseCapture", "LoadCursorW", "SetCursor", "ValidateRect",
+            "LoadImageW", "DestroyIcon", "GetDpiForWindow", "GetSystemMetricsForDpi",
+            "GetDC", "ReleaseDC", "CreateCompatibleDC", "CreateCompatibleBitmap",
+            "DeleteDC", "SelectObject", "DeleteObject", "BitBlt",
+            "CreateSolidBrush", "FillRect", "RoundRect", "GetStockObject",
+            "CreateFontW", "GetTextExtentPoint32W", "SetBkMode", "SetTextColor",
+            "TextOutW", "SaveDC", "RestoreDC", "IntersectClipRect",
+            "OpenClipboard", "CloseClipboard", "EmptyClipboard", "GetClipboardData",
+            "SetClipboardData", "GlobalAlloc", "GlobalFree", "GlobalSize",
+            "GlobalLock", "GlobalUnlock", "lstrcpyW", "lstrcpynW",
+            "CreateNamedPipeW", "ConnectNamedPipe", "DisconnectNamedPipe", "CallNamedPipeW",
+            "ReadFile", "WriteFile", "CloseHandle", "GetLastError", "PeekNamedPipe",
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW", "LocalFree",
+            "GetModuleFileNameW", "SetEnvironmentVariableW", "FreeConsole", "Sleep",
+            "GetDIBits", "PrintWindow",
+            "FindFirstFileW", "FindNextFileW", "FindClose", "SetFocus", "SetForegroundWindow",
+            "GetWindowRect", "SendMessageW", "SetWindowPos", "IsZoomed", "ClientToScreen",
+        ]
+        windows: Link {
+            libs: ["user32", "gdi32", "dwmapi", "advapi32", "shell32"]
+        }
+    }
+    deps: [Dep { name: "vt", source: .Blood }, Dep { name: "pty", source: .Blood, allow_ffi: true }, Dep { name: "md", source: .Blood }]
+}

@@ -1,0 +1,82 @@
+namespace bloodmux
+
+// Freeze the folder when the dialog opens. Reuse the matches for the
+// original prefix until the user edits the field or enters a directory.
+pub struct FileInput {
+    base: str = ""
+    matches: Vec<str> = []
+    index: u64 = 0
+}
+
+priv fn unquote_file(text: str) -> str {
+    let s = text.trim()
+    if s.starts_with("\"") || s.starts_with("'") {
+        let end = s.find_from(s[0..1],1) ?? return s[1..s.len()].clone()
+        if end+1 == s.len() || s.byte(end+1) == 58 {
+            let value = s[1..end].clone()
+            value.push(s[end+1..s.len()])
+            return value
+        }
+    }
+    s
+}
+
+priv fn matching_files(entries: Vec<std.sys.DirEntry>, prefix: str, leaf: str, suffix: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let query = std.text.lower(leaf)
+    let sep = if !std.os.windows() || prefix.ends_with("/") { "/" } else { "\\" }
+    for item in entries {
+        if item.kind != .File && item.kind != .Dir { continue }
+        if item.name == "." || item.name == ".." || !safe_line(item.name) { continue }
+        if !std.text.lower(item.name).starts_with(query) { continue }
+        let name = "$prefix${item.name}"
+        if item.kind == .Dir { name.push(sep) } else { name.push(suffix) }
+        if name.len() <= field_limits(.PreviewFile) { names.push(name) }
+    }
+    names.sort_by_key { name => std.text.lower(name) }
+    names
+}
+
+pub fn App.complete_file(mut a: App, back: bool) needs { std.sys.Fs } {
+    if a.mode != .PreviewFile { return }
+    a.status = ""
+    a.dirty = true
+    if a.files.matches.len() == 1 && (a.draft.ends_with("\\") || a.draft.ends_with("/")) {
+        a.files.matches.clear()
+    }
+    if a.files.matches.is_empty() {
+        let query = unquote_file(a.draft)
+        let (value,line) = file_ref(query) ?? (query.clone(),0u64)
+        let suffix = if line == 0 { "" } else { ":$line" }
+        let end = value.len()
+        while end > 0 && !std.path.is_sep_in(std.path.host_flavor(),value.byte(end-1)) { end -= 1 }
+        let prefix = value[0..end].clone()
+        let folder = local_file_path(a.files.base,prefix)
+        if folder.is_empty() { a.status = if std.os.windows() { "Use a local drive path or /mnt/c/…" } else { "Enter a file path" }; return }
+        let entries = std.sys.Fs.list(folder) catch {
+            std.sys.IoError { .. } => { a.status = "Cannot list $folder"; return }
+        }
+        a.files.matches = matching_files(entries,prefix,value[end..value.len()],suffix)
+        if a.files.matches.is_empty() { a.status = "No matching files in $folder"; return }
+        a.files.index = if back { a.files.matches.len()-1 } else { 0 }
+    } else {
+        let n = a.files.matches.len()
+        a.files.index = if back { (a.files.index+n-1)%n } else { (a.files.index+1)%n }
+    }
+    a.draft = a.files.matches[a.files.index].clone()
+    a.position_field(a.draft.len(),false)
+}
+
+pub fn App.submit_file(mut a: App) {
+    let value = unquote_file(a.draft)
+    if value.ends_with("\\") || value.ends_with("/") {
+        a.files.matches.clear()
+        a.queued = ["complete-file"]
+        return
+    }
+    let .Some((name,line)) = file_ref(value) else { a.status = "Enter a local file path with an optional :line"; return }
+    let path = local_file_path(a.files.base,name)
+    if path.is_empty() { a.status = if std.os.windows() { "Use a local drive path or /mnt/c/…" } else { "Enter a file path" }; return }
+    if line > 0 { path.push(":$line") }
+    a.queued = ["markdown","-h","--",path]
+}

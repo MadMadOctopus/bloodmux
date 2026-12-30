@@ -1,0 +1,143 @@
+namespace bloodmux
+
+// Cairo owns the pixels. SDL wraps them only for the duration of a blit.
+pub extern service Direct {
+    fn image(format: i32, width: i32, height: i32) -> u64 = "cairo_image_surface_create"
+    fn status(surface: u64) -> i32 = "cairo_surface_status"
+    fn pixels(surface: u64) -> u64 = "cairo_image_surface_get_data"
+    fn stride(surface: u64) -> i32 = "cairo_image_surface_get_stride"
+    fn png(surface: u64, @ptr file: [u8]) -> i32 = "cairo_surface_write_to_png"
+    fn flush(surface: u64) = "cairo_surface_flush"
+    fn release(surface: u64) = "cairo_surface_destroy"
+    fn context(surface: u64) -> u64 = "cairo_create"
+    fn destroy(cr: u64) = "cairo_destroy"
+    fn save(cr: u64) = "cairo_save"
+    fn restore(cr: u64) = "cairo_restore"
+    fn color(cr: u64, r: f64, g: f64, b: f64) = "cairo_set_source_rgb"
+    fn box(cr: u64, x: f64, y: f64, w: f64, h: f64) = "cairo_rectangle"
+    fn arc(cr: u64, x: f64, y: f64, r: f64, a: f64, b: f64) = "cairo_arc"
+    fn paint(cr: u64) = "cairo_fill"
+    fn clip(cr: u64) = "cairo_clip"
+    fn position(cr: u64, x: f64, y: f64) = "cairo_move_to"
+    fn reset(cr: u64) = "cairo_new_path"
+    fn layout(cr: u64) -> u64 = "pango_cairo_create_layout"
+    fn set_font(layout: u64, font: u64) = "pango_layout_set_font_description"
+    fn set_text(layout: u64, @ptr data: [u8], n: i32) = "pango_layout_set_text"
+    fn print(cr: u64, layout: u64) = "pango_cairo_show_layout"
+    fn extent(layout: u64, mut w: i32, mut h: i32) = "pango_layout_get_pixel_size"
+    fn font(@ptr name: [u8]) -> u64 = "pango_font_description_from_string"
+    fn unref(obj: u64) = "g_object_unref"
+    fn wrap(data: u64, w: i32, h: i32, depth: i32, pitch: i32, r: u32, g: u32, b: u32, a: u32) -> u64 = "SDL_CreateRGBSurfaceFrom"
+    fn target(hwnd: u64) -> u64 = "SDL_GetWindowSurface"
+    fn blit(src: u64, from_rect: u64, dst: u64, to_rect: u64) -> i32 = "SDL_UpperBlit"
+    fn present(hwnd: u64) -> i32 = "SDL_UpdateWindowSurface"
+    fn free(surface: u64) = "SDL_FreeSurface"
+}
+
+pub struct Canvas {
+    fonts: Fonts
+    surface: u64 = 0
+    cr: u64 = 0
+    layout: u64 = 0
+    w: i32 = 0
+    h: i32 = 0
+}
+
+pub fn Canvas.release(mut dc: Canvas) needs { Direct } {
+    if dc.layout != 0 { Direct.unref(dc.layout) }
+    if dc.cr != 0 { Direct.destroy(dc.cr) }
+    if dc.surface != 0 { Direct.release(dc.surface) }
+    dc = Canvas { fonts:dc.fonts }
+}
+
+pub fn Canvas.size(mut dc: Canvas, w: i32, h: i32) -> bool needs { Direct } {
+    if dc.w == w && dc.h == h { return true }
+    dc.release()
+    dc.surface = Direct.image(1,w,h)
+    if Direct.status(dc.surface) != 0 { return false }
+    dc.cr = Direct.context(dc.surface)
+    dc.layout = Direct.layout(dc.cr)
+    if dc.layout == 0 { return false }
+    dc.w = w
+    dc.h = h
+    true
+}
+
+pub fn Canvas.present(dc: Canvas, hwnd: u64) -> bool needs { Direct } {
+    Direct.flush(dc.surface)
+    let dst = Direct.target(hwnd)
+    if dst == 0 { return false }
+    let src = Direct.wrap(Direct.pixels(dc.surface),dc.w,dc.h,32,Direct.stride(dc.surface),0xff0000,0xff00,0xff,0)
+    if src == 0 { return false }
+    defer { Direct.free(src) }
+    Direct.blit(src,0,dst,0) == 0 && Direct.present(hwnd) == 0
+}
+
+priv fn make_fonts() -> Fonts needs { Direct } {
+    let fonts = Fonts { regular:Direct.font("DejaVu Sans Mono 15px\x00"),bold:Direct.font("DejaVu Sans Mono Bold 15px\x00"),
+        label:Direct.font("DejaVu Sans 13px\x00"),heading:Direct.font("DejaVu Sans Bold 13px\x00"),cw:9,ch:19 }
+    let dc = Canvas { fonts }
+    if dc.size(8,8) {
+        let cell = text_extent(mut dc,fonts.regular,"M")
+        if cell.w > 0 && cell.h > 0 { fonts.cw = cell.w; fonts.ch = cell.h+1 }
+    }
+    dc.release()
+    fonts
+}
+
+priv fn prepare_frame(dc: Canvas) needs { Direct } { Direct.reset(dc.cr) }
+
+priv fn ink(dc: Canvas, rgb: u32) needs { Direct } {
+    Direct.color(dc.cr,((rgb>>16)&255).to_f64()/255.0,((rgb>>8)&255).to_f64()/255.0,(rgb&255).to_f64()/255.0)
+}
+
+priv fn fill(dc: Canvas, r: Rect, color: u32) needs { Direct } {
+    if r.w <= 0 || r.h <= 0 { return }
+    ink(dc,color)
+    Direct.box(dc.cr,r.x.to_f64(),r.y.to_f64(),r.w.to_f64(),r.h.to_f64())
+    Direct.paint(dc.cr)
+}
+
+priv fn card(dc: Canvas, r: Rect, color: u32, corner: i32) needs { Direct } {
+    if r.w <= corner || r.h <= corner || corner < 2 { fill(dc,r,color); return }
+    let rad = corner.to_f64()/2.0
+    let l = r.x.to_f64()+rad
+    let t = r.y.to_f64()+rad
+    let right = (r.x+r.w).to_f64()-rad
+    let bottom = (r.y+r.h).to_f64()-rad
+    let q = 1.5707963267948966
+    ink(dc,color)
+    Direct.reset(dc.cr)
+    Direct.arc(dc.cr,right,t,rad,-q,0.0)
+    Direct.arc(dc.cr,right,bottom,rad,0.0,q)
+    Direct.arc(dc.cr,l,bottom,rad,q,q*2.0)
+    Direct.arc(dc.cr,l,t,rad,q*2.0,q*3.0)
+    Direct.paint(dc.cr)
+}
+
+priv fn clip_to(dc: Canvas, r: Rect) needs { Direct } {
+    Direct.save(dc.cr)
+    Direct.box(dc.cr,r.x.to_f64(),r.y.to_f64(),r.w.to_f64(),r.h.to_f64())
+    Direct.clip(dc.cr)
+}
+
+priv fn pop_clip(dc: Canvas) needs { Direct } { Direct.restore(dc.cr) }
+
+priv fn label(mut dc: Canvas, face: u64, x: i32, y: i32, color: u32, text: str) needs { Direct } {
+    if text.is_empty() { return }
+    ink(dc,color)
+    Direct.position(dc.cr,x.to_f64(),y.to_f64())
+    Direct.set_font(dc.layout,face)
+    Direct.set_text(dc.layout,text,text.len().to_i32())
+    Direct.print(dc.cr,dc.layout)
+}
+
+priv fn text_extent(mut dc: Canvas, face: u64, text: str) -> Extent needs { Direct } {
+    let extent = Extent {}
+    if !text.is_empty() {
+        Direct.set_font(dc.layout,face)
+        Direct.set_text(dc.layout,text,text.len().to_i32())
+        Direct.extent(dc.layout,mut extent.w,mut extent.h)
+    }
+    extent
+}

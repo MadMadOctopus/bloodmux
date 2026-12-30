@@ -1,0 +1,124 @@
+namespace muxbench
+
+priv fn compatible(a: Report, b: Report) -> bool {
+    let x = a.machine
+    let y = b.machine
+    a.protocol == b.protocol && x.cpu == y.cpu && x.os == y.os && a.logical_cpus == b.logical_cpus
+        && x.shell == y.shell && x.power_plan == y.power_plan && x.runner_sha256 == y.runner_sha256
+        && a.workload.client_width == b.workload.client_width && a.workload.client_height == b.workload.client_height
+        && a.workload.dpi == b.workload.dpi
+}
+
+priv fn read_reports(files: Vec<str>) -> Vec<Report> needs { std.sys.Fs, std.sys.Stdio } {
+    let reports: Vec<Report> = []
+    for path in files {
+        let raw = std.sys.Fs.read_text(path) ?? return []
+        let r = std.json.decode<Report>(raw) ?? return []
+        let w = r.workload
+        if r.protocol != "muxbench-win64-v1" || r.visible.raw_ms.len() != 10 || r.shell_ready.raw_ms.len() != 10
+            || r.logical_cpus == 0 || w.idle.samples.len() < 2 || w.messaging.samples.len() < 2 { return [] }
+        let .Some((latency,late)) = analyze(w.send_ns,w.read_ns) else { return [] }
+        if !reports.is_empty() {
+            let first = reports[0]
+            if !compatible(first,r) || first.machine.app_sha256 != r.machine.app_sha256
+                || first.machine.cli_sha256 != r.machine.cli_sha256 || std.json.encode(first.adapter) != std.json.encode(r.adapter) {
+                std.sys.Stdio.eprintln("Inconsistent test setup or build in $path")
+                return []
+            }
+            for old in reports {
+                if old.machine.utc == r.machine.utc { std.sys.Stdio.eprintln("Duplicate run: $path"); return [] }
+            }
+        }
+        if late > 0 { std.sys.Stdio.eprintln("Warning: $late message deadlines missed in $path. Check load comparability.") }
+        let idle = summarize(w.idle.samples,r.logical_cpus)
+        let messaging = summarize(w.messaging.samples,r.logical_cpus)
+        r.workload.latency = latency
+        r.workload.deadline_misses = late
+        r.workload.idle = idle
+        r.workload.messaging = messaging
+        reports.push(r)
+    }
+    reports
+}
+
+priv fn median(values: Vec<f64>) -> f64 {
+    let sorted = values.clone()
+    std.perf.stats.sort_f64(mut sorted)
+    std.perf.stats.median_sorted(sorted)
+}
+
+// Pool individual timing samples. Take the median of per-run resource
+// averages so one slow run cannot dominate. Peak means highest observed.
+priv fn metrics(reports: Vec<Report>) -> Vec<(str,f64)> {
+    let windows: Vec<f64> = []
+    let shells: Vec<f64> = []
+    let messages: Vec<f64> = []
+    let misses: u64 = 0
+    for r in reports {
+        for x in r.visible.raw_ms { windows.push(x) }
+        for x in r.shell_ready.raw_ms { shells.push(x) }
+        for x in r.workload.latency.raw_ms { messages.push(x) }
+        misses += r.workload.deadline_misses
+    }
+    let v = distribution(windows)
+    let s = distribution(shells)
+    let d = distribution(messages)
+    let rows: Vec<(str,f64)> = [
+        ("Visible window, median ms",v.median_ms), ("Visible window, p95 ms",v.p95_ms),
+        ("PowerShell ready, median ms",s.median_ms), ("PowerShell ready, p95 ms",s.p95_ms),
+        ("Pane delivery, median ms",d.median_ms), ("Pane delivery, p95 ms",d.p95_ms),
+        ("Pane delivery, maximum ms",d.max_ms), ("Missed deadlines",misses.to_f64())
+    ]
+    for active in [false,true] {
+        let label = if active { "Messaging" } else { "Idle" }
+        let cpu: Vec<f64> = []
+        let core: Vec<f64> = []
+        let ws: Vec<f64> = []
+        let committed: Vec<f64> = []
+        let peak: f64 = 0.0
+        for r in reports {
+            let phase = if active { r.workload.messaging } else { r.workload.idle }
+            cpu.push(phase.cpu_pct_machine)
+            core.push(phase.cpu_pct_one_core)
+            ws.push(phase.mean_working_set_mib)
+            committed.push(phase.mean_private_mib)
+            if phase.peak_working_set_mib > peak { peak = phase.peak_working_set_mib }
+        }
+        rows.push(("$label CPU, % of machine",median(cpu)))
+        rows.push(("$label CPU, % of one core",median(core)))
+        rows.push(("$label mean working set, MiB",median(ws)))
+        rows.push(("$label peak working set, MiB",peak))
+        rows.push(("$label mean private bytes, MiB",median(committed)))
+    }
+    rows
+}
+
+priv fn comparison(args: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let both = args[0] == "compare"
+    if both && (args.len()-1)%2 != 0 { return false }
+    let split = if both { 1+(args.len()-1)/2 } else { args.len() }
+    let left = read_reports(args.slice(1,split))
+    if left.is_empty() { return false }
+    let a = metrics(left)
+    let out = ""
+    if both {
+        let right = read_reports(args.slice(split,args.len()))
+        if right.is_empty() { return false }
+        if !compatible(left[0],right[0]) {
+            std.sys.Stdio.eprintln("Setup mismatch. Check CPU, OS, PowerShell, power plan, runner hash, DPI and client area.")
+            return false
+        }
+        let b = metrics(right)
+        out.push("| Metric | ${left[0].adapter.name} | ${right[0].adapter.name} | Right minus left |\n|---|---:|---:|---:|\n")
+        for i in 0..a.len() {
+            let (name,x) = a[i]
+            let y = b[i].1
+            out.push("| $name | ${std.text.fmt_f64_fixed(x,3)} | ${std.text.fmt_f64_fixed(y,3)} | ${std.text.fmt_f64_fixed(y-x,3)} |\n")
+        }
+    } else {
+        out.push("| Metric | ${left[0].adapter.name} |\n|---|---:|\n")
+        for (name,x) in a { out.push("| $name | ${std.text.fmt_f64_fixed(x,3)} |\n") }
+    }
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return false }
+    true
+}

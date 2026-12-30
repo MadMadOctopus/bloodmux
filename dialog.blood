@@ -1,0 +1,66 @@
+namespace bloodmux
+
+@derive(Copy, Eq)
+pub enum DialogButton { Escape, Confirm, Cancel, ChangePane, Insert, Run, PreviousHit, NextHit, PreviousFile, NextFile }
+
+priv fn modal_box(a: App) -> Rect {
+    if a.mode == .Find { return find_box(a) }
+    let w = std.num.min(if a.mode == .PreviewFile { 590 } else { 500 },std.num.max(100,a.w-30))
+    let h = if is_picker(a.mode) { (if a.mode == .Jobs { 196 } else { 70 })+std.num.max(1,std.num.min(menu_items(a).len(),visible_rows(a))).to_i32()*34 }
+        else if a.mode == .PreviewFile { if w < 476 { 232 } else { 188 } }
+        else if a.mode == .Send && w < 490 { 250 }
+        else if (a.mode == .ScratchPaste || a.mode == .Recover || a.mode == .Paste || a.mode == .Close || a.mode == .CloseWorkspace || text_dialog(a.mode)) && w < 350 { 206 }
+        else { 162 }
+    Rect { x:(a.w-w)/2, y:std.num.max(2,(a.h-h)/2), w, h }
+}
+
+// Painting and mouse input always use the same rectangles, including the key labels.
+priv fn dialog_buttons(mode: Mode, r: Rect) -> Vec<(DialogButton,Rect)> {
+    if mode == .Find {
+        let size: i32 = if r.w < 190 { 22 } else { 30 }
+        let width: i32 = if r.w < 190 { 22 } else { 40 }
+        let esc = Rect { x:r.x+r.w-width-3,y:r.y+3,w:width,h:r.h-6 }
+        if r.w < 118 { return [(.Escape,esc)] }
+        return [
+            (.PreviousHit,Rect { x:esc.x-2*(size+3),w:size,..esc }),
+            (.NextHit,Rect { x:esc.x-size-3,w:size,..esc }),
+            (.Escape,esc)
+        ]
+    }
+    let x = r.x+18
+    let y = r.y+108
+    let w = r.w-36
+    let buttons: Vec<(DialogButton,Rect)> = [
+        (.Escape,Rect { x:r.x+r.w-61,y:r.y+11,w:44,h:28 })
+    ]
+    if mode == .PreviewFile {
+        let stacked = r.w < 476
+        let prev = if stacked { x } else { x+174 }
+        let next = if stacked { x+w/2+3 } else { x+344 }
+        let row = if stacked { y+44 } else { y }
+        buttons.push((.Confirm,Rect { x,y,w:if stacked { w } else { 166 },h:36 }))
+        buttons.push((.PreviousFile,Rect { x:prev,y:row,w:next-prev-8,h:36 }))
+        buttons.push((.NextFile,Rect { x:next,y:row,w:x+w-next,h:36 }))
+    } else if mode == .Send {
+        let stacked = r.w < 490
+        buttons.push((.ChangePane,Rect { x,y,w:if stacked { w } else { 148 },h:36 }))
+        buttons.push((.Insert,if stacked { Rect { x,y:y+44,w,h:36 } }
+            else { Rect { x:x+156,y,w:108,h:36 } }))
+        buttons.push((.Run,if stacked { Rect { x,y:y+88,w,h:36 } }
+            else { Rect { x:x+272,y,w:w-272,h:36 } }))
+    } else if mode == .ScratchPaste || mode == .Close || mode == .Recover || mode == .Paste || text_dialog(mode) || mode == .CloseWorkspace {
+        let stacked = r.w < 350
+        buttons.push((.Confirm,Rect { x,y,w:if stacked { w } else { 161 },h:36 }))
+        buttons.push((.Cancel,if stacked { Rect { x,y:y+44,w,h:36 } }
+            else { Rect { x:x+169,y,w:116,h:36 } }))
+    }
+    buttons
+}
+
+priv fn dialog_hit(a: App, x: i32, y: i32) -> Option<DialogButton> {
+    if a.mode == .Normal || a.mode == .Prefix { return .None }
+    for (button,r) in dialog_buttons(a.mode,modal_box(a)) {
+        if r.has(x,y) { return .Some(button) }
+    }
+    .None
+}

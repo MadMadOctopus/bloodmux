@@ -1,0 +1,144 @@
+namespace bloodmux
+
+pub struct Session {
+    id: u64
+    profile: Profile
+    title: str = ""
+    start_dir: str = ""
+    journal: JobLog = JobLog {}
+    job: bool = false
+    agent_state: str = ""
+    exit_code: i32 = -1
+    // Zero children for a display-only stream pane, one for a shell.
+    children: Vec<pty.Pty>
+    term: vt.Terminal
+    frame: vt.Snapshot
+    input: std.bytes.Bytes
+    events: Vec<vt.Event> = []
+    done: bool = false
+    forwarding: bool = false
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    error: str = ""
+}
+
+pub fn Session.open(id: u64, profile: Profile) -> Session needs { pty.PtySys } fails { std.sys.IoError } {
+    Session.open_at(id,profile,"")?
+}
+
+pub fn Session.cwd(s: Session) -> str {
+    let reported = reported_dir(s.profile,s.term.cwd())
+    if reported.is_empty() { s.start_dir.clone() } else { reported }
+}
+
+priv fn open_related(id: u64, profile: Profile, explicit: str, parent: Session, base: str) -> Session
+    needs { pty.PtySys } fails { std.sys.IoError } {
+    if !explicit.is_empty() || profile == .Empty { return Session.open_at(id,profile,explicit)? }
+    let path = inherited_dir(parent.profile,profile,pane_path(parent,base))
+    if !path.is_empty() {
+        // A reported directory can disappear before a split is requested.
+        if (try Session.open_at(id,profile,path)) is .Ok(child) { return move child }
+    }
+    Session.open(id,profile)?
+}
+
+pub fn Session.open_at(id: u64, profile: Profile, cwd: str) -> Session needs { pty.PtySys } fails { std.sys.IoError } {
+    launch_pane(id,profile,cwd,"")?
+}
+
+pub fn Session.run_job(id: u64, command: str, cwd: str) -> Session needs { pty.PtySys } fails { std.sys.IoError } {
+    if command.trim().is_empty() || !safe_line(command) { fail std.sys.io(std.sys.IoKind.Invalid,"job") }
+    launch_pane(id,job_profile(),cwd,command)?
+}
+
+pub fn Session.stop(move s: Session) needs { pty.PtySys, std.os.Libc } {
+    let Session { children, .. } = move s
+    for child in move children { let _ = child.kill_and_close() }
+}
+
+pub fn Session.resize(mut s: Session, r: Rect, cw: i32, ch: i32) needs { pty.PtySys } {
+    if r.w <= 0 || r.h <= 0 || s.done { return }
+    let cols = std.num.clamp((r.w-2*PAD)/cw, 4, 1024).to_u16()
+    let rows = std.num.clamp((r.h-2*PAD)/ch, 2, 512).to_u16()
+    if s.term.cols() == cols.to_u64() && s.term.rows() == rows.to_u64() { return }
+    if s.profile != .Empty {
+        s.children[0].resize(pty.WinSize.new(rows,cols)) catch {
+            std.sys.IoError { kind, .. } => { s.error = "Resize failed ($kind)"; return }
+        }
+    }
+    s.term.resize(rows.to_u64(), cols.to_u64())
+}
+
+pub fn Session.write(mut s: Session, data: [u8]) needs { pty.PtySys, std.os.Libc } {
+    if s.done || data.len() == 0 { return }
+    if s.profile == .Empty { s.term.feed(data); return }
+    s.children[0].write_all(data) catch { std.sys.IoError { .. } => { s.error = "Input failed" } }
+}
+
+pub fn Session.send(mut s: Session, data: [u8]) needs { pty.PtySys, std.os.Libc } {
+    if s.profile == .Empty { return }
+    s.term.scroll(.Bottom)
+    s.term.clear_selection()
+    s.write(data)
+}
+
+pub fn Session.paste(mut s: Session, text: str, submit: bool) needs { pty.PtySys, std.os.Libc } {
+    let data = s.term.encode_paste(text)
+    s.send(data.view_of())
+    if submit { s.send("\r") }
+}
+
+// The PTY reports EOF after the last bytes from the child have drained.
+// Reap now to retain the exit code even while the pane remains on screen.
+priv fn finish_pane(mut s: Session) needs { pty.PtySys, std.os.Libc } {
+    s.done = true
+    let child = s.children.pop() ?? return
+    let exit = child.try_wait()
+    let closed = child.kill_and_close()
+    let status = exit ?? closed
+    if status.code() is .Some(code) && code <= 2147483647 { s.exit_code = code.to_i32() }
+}
+
+// Each visible or hidden pane gets a bounded share of every poll cycle.
+// Deliver VT replies (including cursor position reports) only to their source.
+pub fn Session.poll(mut s: Session) -> bool needs { pty.PtySys, std.os.Libc } {
+    if s.done || s.profile == .Empty { return false }
+    let changed = false
+    for _ in 0..4 {
+        s.input.clear()
+        let count = s.children[0].read_within(mut s.input, std.time.millis(0)) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .TimedOut && kind != .WouldBlock {
+                    finish_pane(mut s)
+                    s.error = "Connection closed"
+                    return true
+                }
+                break
+            }
+        }
+        if count == 0 {
+            finish_pane(mut s)
+            return true
+        }
+        changed = true
+        if s.job { s.journal.append(s.input.view_of()) }
+        if s.forwarding { s.output.push_bytes(s.input.view_of()) }
+        s.term.feed(s.input.view_of())
+        s.term.drain_events(mut s.events)
+        for event in s.events {
+            if event is .Reply(bytes) {
+                s.children[0].write_all(bytes.view_of()) catch { std.sys.IoError { .. } => { s.error = "Reply failed" } }
+            }
+        }
+    }
+    changed
+}
+
+test "terminal preserves styled output across fragmented input and resizing" {
+    let t = vt.Terminal.new(10, 40)
+    t.feed_str("\x1b[3")
+    t.feed_str("2mready\x1b[0m")
+    assert t.row_text(0).starts_with("ready")
+    assert t.style_at(0,0).fg() == .Indexed(2)
+    t.resize(16, 80)
+    assert t.row_text(0).starts_with("ready")
+}

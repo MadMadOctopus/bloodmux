@@ -1,0 +1,256 @@
+namespace bloodmux
+
+pub fn Session.caption(p: Session) -> str {
+    if p.title.is_empty() { p.profile.name() } else { p.title.clone() }
+}
+
+pub fn Session.state(p: Session) -> str {
+    if p.done {
+        if p.exit_code > 0 { return "failed" }
+        if p.exit_code == 0 { return "finished" }
+        return "exited"
+    }
+    if p.job { return "running" }
+    if !p.agent_state.is_empty() { return p.agent_state.clone() }
+    if p.profile == .Empty { "stream" } else { "shell" }
+}
+
+priv fn tab_zone(r: Rect) -> Rect {
+    Rect { x:r.x+r.w/4,y:r.y+r.h/4,w:r.w/2,h:r.h/2 }
+}
+
+priv fn header_at(a: App, x: i32, y: i32) -> bool {
+    let l = a.windows[a.active].layout
+    let pane = l.hit(x,y)
+    pane != 0 && y < l.content(pane).y
+}
+
+priv fn add_tab_box(l: Layout, id: u64) -> Rect {
+    let r = l.area(id)
+    if r.w < 45 || r.h < TAB_BAR { return Rect {} }
+    let width: i32 = if r.w >= 228 { 68 } else { 28 }
+    let offset: i32 = if l.is_float(id) { 9 } else { 6 }
+    Rect { x:r.x+r.w-width-offset,y:r.y+offset,w:width,h:26 }
+}
+
+priv fn tile_tabs(l: Layout, id: u64) -> Vec<(u64,Rect)> {
+    let members = l.tab_members(id)
+    if members.is_empty() { members.push(id) }
+    let out: Vec<(u64,Rect)> = []
+    let r = l.area(id)
+    if r.w < 45 || r.h < TAB_BAR { return out }
+    let floating = l.is_float(id)
+    let left = r.x+(if floating { 32 } else { 6 })
+    let room = add_tab_box(l,id).x-left-5
+    if room < 16 { return out }
+    let count = std.num.min(members.len(),std.num.max(1,room/30).to_u64())
+    let selected = for i in 0..members.len() { if members[i] == id { break i } } else { 0 }
+    let start = std.num.min(members.len()-count,(selected+1).saturating_sub(count))
+    let step = std.num.min(184,room/count.to_i32())
+    for i in 0..count {
+        out.push((members[start+i],Rect { x:left+i.to_i32()*step,y:r.y+(if floating { 9 } else { 6 }),w:step-3,h:26 }))
+    }
+    out
+}
+
+priv fn tile_tab_at(l: Layout, id: u64, x: i32, y: i32) -> Option<u64> {
+    if !l.area(id).has(x,y) || y >= l.content(id).y { return .None }
+    for (pane,rect) in tile_tabs(l,id) { if rect.has(x,y) { return .Some(pane) } }
+    .None
+}
+
+priv fn close_tab_box(l: Layout, id: u64) -> Rect {
+    for (pane,r) in tile_tabs(l,id) {
+        if pane == id && r.w >= 100 { return Rect { x:r.x+r.w-25,w:25,..r } }
+    }
+    Rect {}
+}
+
+priv fn paint_tile_tabs(mut dc: Canvas, a: App, id: u64) needs { Win, Direct, std.Unsafe } {
+    let w = a.windows[a.active]
+    let f = dc.fonts
+    let r = w.layout.area(id)
+    if r.w < 45 || r.h < TAB_BAR { return }
+    let accent = a.prefs.accent
+    let floating = w.layout.is_float(id)
+    clip_to(dc,r.inset(3))
+    let h = if floating { FLOAT_BAR } else { TAB_BAR }
+    fill(dc,Rect { x:r.x,y:r.y,w:r.w,h },if floating { 0x1f2832 } else { 0x151a20 })
+    fill(dc,Rect { x:r.x,y:r.y+h-1,w:r.w,h:1 },EDGE)
+    if floating {
+        for i in 0..3 {
+            let y = r.y+16+i.to_i32()*5
+            fill(dc,Rect { x:r.x+13,y,w:2,h:2 },DIM)
+            fill(dc,Rect { x:r.x+18,y,w:2,h:2 },DIM)
+        }
+    }
+    let docked = a.mode == .Find && id == a.find_pane && a.find_position.is_none()
+    let close = close_tab_box(w.layout,id)
+    for (pane,tab) in tile_tabs(w.layout,id) {
+        if docked && tab.x+tab.w > find_dock(a).x { continue }
+        let i = w.index(pane)
+        if i >= w.panes.len() { continue }
+        let selected = pane == id
+        let hot = tab.has(a.mx,a.my)
+        let active = selected && w.layout.focus == id
+        if selected || hot { card(dc,tab,if active { ACTIVE } else { EDGE },7) }
+        let show_close = selected && close.w > 0
+        let room = tab.w-(if show_close { close.w } else { 0 })
+        clip_to(dc,Rect { w:room,..tab }.inset(1))
+        let x = tab.x+(if tab.w < 45 { 5 } else { 9 })
+        label(mut dc,f.heading,x,tab.y+3,if active { accent } else { DIM },"$i")
+        if room >= 54 {
+            label(mut dc,f.label,x+20,tab.y+4,if selected || hot { TEXT } else { DIM },w.panes[i].caption())
+        }
+        pop_clip(dc)
+        if show_close {
+            let over = close.has(a.mx,a.my)
+            if over { card(dc,close.inset(3),0x67353c,5) }
+            label(mut dc,f.heading,close.x+7,close.y+3,if over { TEXT } else { DIM },"×")
+        }
+    }
+    if docked { pop_clip(dc); return }
+    let add = add_tab_box(w.layout,id)
+    let over = add.has(a.mx,a.my)
+    card(dc,add,if over { 0x304b48 } else { 0x252e38 },7)
+    label(mut dc,f.heading,add.x+(if add.w < 30 { 8 } else { 10 }),add.y+3,if over { accent } else { TEXT },if add.w < 30 { "+" } else { "+  Tab" })
+    pop_clip(dc)
+}
+
+priv fn paint_drop(mut dc: Canvas, a: App, id: u64) needs { Win, Direct, std.Unsafe } {
+    let l = a.windows[a.active].layout
+    let dest = l.hit(a.mx,a.my)
+    if dest == id || dest == 0 || l.is_float(dest) { return }
+    let r = l.area(dest)
+    let center = tab_zone(r)
+    if center.has(a.mx,a.my) {
+        let badge = Rect { x:r.x+r.w/2-68,y:r.y+r.h/2-18,w:136,h:36 }
+        card(dc,badge,GREEN,10)
+        let face = dc.fonts.heading
+        label(mut dc,face,badge.x+14,badge.y+7,BG,"Group as tabs")
+    } else {
+        let edge = drop_edge(r,a.mx,a.my)
+        let bar = if edge.across { Rect { x:if edge.before { r.x } else { r.x+r.w-5 },w:5,..r } }
+            else { Rect { y:if edge.before { r.y } else { r.y+r.h-5 },h:5,..r } }
+        card(dc,bar,GREEN,4)
+    }
+}
+
+priv fn arrow(vk: u64) -> Option<Direction> {
+    match vk {
+        37 => .Some(.Left)
+        38 => .Some(.Up)
+        39 => .Some(.Right)
+        40 => .Some(.Down)
+        _ => .None
+    }
+}
+
+priv fn direction(flags: str) -> Option<Direction> {
+    if flags.contains("L") { .Some(.Left) }
+    else if flags.contains("R") { .Some(.Right) }
+    else if flags.contains("U") { .Some(.Up) }
+    else if flags.contains("D") { .Some(.Down) }
+    else { .None }
+}
+
+pub fn App.adjust(mut a: App, j: u64, id: u64, dir: Direction, cells: u64) -> bool needs { pty.PtySys } {
+    if cells == 0 || cells > 4096 { return false }
+    let unit = if dir == .Left || dir == .Right { a.fonts.cw } else { a.fonts.ch }
+    if !a.windows[j].layout.resize(id,dir,unit*cells.to_i32()) { return false }
+    a.arrange(j)
+    true
+}
+
+@derive(Copy, Eq)
+pub enum Motion { Focus, Resize, Swap }
+
+pub fn App.navigate(mut a: App, dir: Direction, kind: Motion) needs { pty.PtySys } {
+    let j = a.active
+    let id = a.windows[j].layout.focus
+    if kind == .Resize {
+        if !a.adjust(j,id,dir,a.prefs.step_size) { a.status = "No divider in this direction" }
+        return
+    }
+    let dest = a.windows[j].layout.neighbor(id,dir)
+    if dest == id { a.status = "No pane in this direction"; return }
+    if kind == .Swap {
+        if !a.windows[j].layout.swap(id,dest) { a.status = "Cannot swap those panes"; return }
+        a.reflow()
+    } else { a.focus(dest) }
+}
+
+pub fn App.cycle_tab(mut a: App, back: bool) needs { pty.PtySys } {
+    let l = a.windows[a.active].layout
+    let next = l.tab_step(l.focus,back)
+    if next == l.focus { a.status = "This tile has no other tabs"; return }
+    a.focus(next)
+}
+
+pub fn App.swap_relative(mut a: App, back: bool) needs { pty.PtySys } {
+    let j = a.active
+    let id = a.windows[j].layout.focus
+    let other = a.next(id,back)
+    if a.windows[j].layout.swap(id,other) { a.reflow() }
+}
+
+pub fn App.tile_command(mut a: App, c: Command, j: u64, i: u64) -> str needs { pty.PtySys } {
+    let id = a.windows[j].panes[i].id
+    let old = a.windows[j].layout.focus
+    match c.verb {
+        "select-pane" => {
+            if c.flags.contains("T") {
+                if !safe_line(c.title) || c.title.len() > 256 { return "!invalid title" }
+                a.windows[j].panes[i].title = c.title.clone()
+            } else {
+                let next = if direction(c.flags) is .Some(dir) { a.windows[j].layout.neighbor(id,dir) } else { id }
+                a.windows[j].layout.select(next)
+            }
+        }
+        "resize-pane" => {
+            if c.flags.contains("Z") {
+                a.windows[j].layout.select(id)
+                a.windows[j].layout.zoom = !a.windows[j].layout.zoom
+            } else {
+                let .Some(dir) = direction(c.flags) else { return "!use resize-pane -Z or -L/-R/-U/-D [amount]" }
+                let n = std.num.parse_u64(c.words.get_cloned(0) ?? "1") ?? return "!invalid adjustment"
+                if !a.adjust(j,id,dir,n) { return "!no adjustable divider or invalid amount" }
+                return "+"
+            }
+        }
+        "float-pane" => { a.windows[j].layout.select(id); a.windows[j].layout.toggle_float() }
+        "select-tab" => {
+            let next = a.windows[j].layout.tab_step(id,c.flags.contains("p"))
+            if next == id { return "!no other tabs" }
+            a.windows[j].layout.select(next)
+        }
+        "ungroup-pane" => {
+            if !a.windows[j].layout.ungroup(id) { return "!not a tab" }
+        }
+        "group-pane" | "swap-pane" => {
+            let source = a.windows[a.active].layout.focus
+            if !c.source.is_empty() {
+                let src = Command { verb:"select-pane",session:a.name.clone(),target:c.source.clone() }
+                parse_target(mut src)
+                if !src.bad.is_empty() || std.text.ascii_lower_str(src.session) != std.text.ascii_lower_str(a.name) { return "!invalid source session" }
+                let .Some((k,n)) = a.target_pane(src) else { return "!no such source" }
+                if k != j { return "!panes must belong to the same window" }
+                source = a.windows[k].panes[n].id
+            } else if c.flags.contains("U") || c.flags.contains("D") {
+                let n = a.windows[j].panes.len()
+                let slot = if c.flags.contains("U") { (i+n-1)%n } else { (i+1)%n }
+                source = a.windows[j].panes[slot].id
+            }
+            if c.verb == "group-pane" {
+                if !a.windows[j].layout.group(source,id) { return "!choose two separate tiled panes" }
+            } else {
+                if !a.windows[j].layout.swap(source,id) { return "!choose two different panes in the same window" }
+                a.windows[j].layout.select(source)
+            }
+            if c.flags.contains("d") { a.windows[j].layout.select(old) }
+        }
+        _ => return "!unknown layout command"
+    }
+    a.arrange(j)
+    "+"
+}

@@ -1,0 +1,470 @@
+namespace bloodmux
+
+@derive(Copy, Eq)
+pub enum Action {
+    Choose(Split)
+    Launch { profile: Profile, split: Split }
+    CopyText
+    PasteText
+    Send
+    Next
+    Float
+    Zoom
+    Close
+    WorkspaceMenu(Mode)
+    Switch(u64)
+    MoveTo(u64)
+    Reveal(u64)
+    Sidebar
+    Scratchpad
+    ViewShortcut
+    PickTemplate
+    LoadTemplate(u64)
+    Untab
+    Save
+}
+
+// Labels, shortcuts and actions stay together for both keyboard and mouse.
+priv fn entries(mode: Mode) -> Vec<(str,str,Action)> {
+    if mode is .Profiles(split) { return shell_choices(split) }
+    [
+        ("New terminal…","Alt + Enter",.Choose(.Auto)),
+        ("Split right…","Alt + R",.Choose(.Right)),
+        ("Split down…","Alt + D",.Choose(.Down)),
+        ("Copy","Ctrl + C",.CopyText),
+        ("Paste","Ctrl + V",.PasteText),
+        ("New tab…","Ctrl + Shift + T",.Choose(.Tab)),
+        ("Send text to pane…","Alt + M",.Send),
+        ("Next pane","Alt + N",.Next),
+        ("Toggle floating","Alt + Space",.Float),
+        ("Toggle zoom","Alt + F",.Zoom),
+        ("Close pane…","Ctrl+F4 / Alt+W",.Close),
+        ("New workspace…","Ctrl + Shift + N",.WorkspaceMenu(.NewWorkspace)),
+        ("Switch workspace…","Ctrl + B   W",.WorkspaceMenu(.Windows)),
+        ("Move pane to…","Alt + Shift + M",.WorkspaceMenu(.MoveTo)),
+        ("Rename workspace…","Ctrl + B   ,",.WorkspaceMenu(.Rename)),
+        ("Close workspace…","Ctrl + B   &",.WorkspaceMenu(.CloseWorkspace)),
+        ("Find in pane…","Ctrl + Shift + F",.WorkspaceMenu(.Find)),
+        ("Rename pane…","Alt + Shift + R",.WorkspaceMenu(.Title)),
+        ("Split tab out","Alt + Shift + T",.Untab),
+        ("Jobs and agents…","Alt + J",.WorkspaceMenu(.Jobs)),
+        ("Run background job…","",.WorkspaceMenu(.JobCommand)),
+        ("Preview file · Markdown or text…","Tab to complete",.WorkspaceMenu(.PreviewFile)),
+        ("Insert preview command","Ctrl + Shift + M",.ViewShortcut),
+        ("Toggle sidebar","",.Sidebar),
+        ("Save session layout","Ctrl + Shift + S",.Save),
+        ("Restore saved layout…","Ctrl + Shift + O",.WorkspaceMenu(.Restore)),
+        ("Save workspace template…","",.WorkspaceMenu(.SaveTemplate)),
+        ("Open workspace template…","",.PickTemplate),
+        ("Toggle scratchpad","Alt + S",.Scratchpad)
+    ]
+}
+
+priv fn is_picker(mode: Mode) -> bool {
+    mode == .Templates || mode == .Menu || (mode is .Profiles) || mode == .Windows || mode == .MoveTo || mode == .Jobs
+}
+
+priv fn menu_items(a: App) -> Vec<(str,str,Action)> {
+    if a.mode == .Jobs { return job_menu(a) }
+    if a.mode == .Templates {
+        let items: Vec<(str,str,Action)> = []
+        let filter = std.text.ascii_lower_str(a.draft)
+        for i in 0..a.templates.len() {
+            let name = a.templates[i]
+            if filter.is_empty() || std.text.ascii_lower_str(name).contains(filter) {
+                items.push((name.clone(),"Open",.LoadTemplate(i)))
+            }
+        }
+        return items
+    }
+    if a.mode == .Menu {
+        let rows = entries(.Menu)
+        let p = a.windows[a.active].panes[a.current()]
+        for row in mut rows {
+            if row.2 != .ViewShortcut { continue }
+            if !preview_hint(a,p.id).is_empty() { row.0 = "Toggle Markdown rendering" }
+            else if p.profile == .Empty || p.job || p.done { row.0 = "Browse files…" }
+            break
+        }
+        if a.draft.is_empty() { return rows }
+        let matches: Vec<(str,str,Action)> = []
+        let q = std.text.ascii_lower_str(a.draft)
+        for (label,key,act) in rows {
+            if std.text.ascii_lower_str(label).contains(q) { matches.push((label.clone(),key.clone(),act)) }
+        }
+        return matches
+    }
+    if a.mode != .Windows && a.mode != .MoveTo { return entries(a.mode) }
+    let items: Vec<(str,str,Action)> = []
+    let query = std.text.ascii_lower_str(a.draft)
+    for j in 0..a.windows.len() {
+        let w = a.windows[j]
+        if a.mode == .MoveTo && j == a.active { continue }
+        let name = "${w.number}   ${w.name}"
+        if !query.is_empty() && !std.text.ascii_lower_str(name).contains(query) { continue }
+        let desc = if j == a.active { "Current" } else if w.panes.len() == 1 { "1 pane" } else { "${w.panes.len()} panes" }
+        let act = if a.mode == .MoveTo { Action.MoveTo(j) } else { Action.Switch(j) }
+        items.push((name,desc,act))
+    }
+    items
+}
+
+priv fn visible_rows(a: App) -> u64 {
+    std.num.max(1,(a.h-82-(if a.mode == .Jobs { 126 } else { 0 }))/34).to_u64()
+}
+
+priv fn first_row(a: App) -> u64 {
+    let rows = visible_rows(a)
+    let n = menu_items(a).len()
+    let selected = std.num.min(a.choice,n.saturating_sub(1))
+    let top = std.num.min(a.picker_start,n.saturating_sub(rows))
+    std.num.clamp(top,(selected+1).saturating_sub(rows),selected)
+}
+
+pub fn App.action(mut a: App, action: Action) needs { Clipboard, pty.PtySys, std.os.Libc } {
+    a.menu(.Normal)
+    match action {
+        .Choose(split) => a.menu(.Profiles(split))
+        .Launch { profile, split } => {
+            let across = match split {
+                .Auto => a.windows[a.active].layout.area(a.windows[a.active].layout.focus).wide()
+                .Right => true
+                .Down => false
+                .Tab => {
+                    a.split_at(a.active,a.windows[a.active].layout.focus,profile,SplitOptions { across:true,tab:true })
+                    return
+                }
+                .Scratchpad => {
+                    let result = a.toggle_scratch(profile)
+                    if result != "+" { a.status = result[1..result.len()].clone() }
+                    return
+                }
+                .Workspace => {
+                    let title = a.draft.trim()
+                    let _ = a.create_workspace(a.free_slot(),title,profile,false)
+                    a.draft.clear()
+                    return
+                }
+            }
+            a.open(profile,across)
+        }
+        .CopyText => a.copy_selection()
+        .PasteText => a.paste_clip()
+        .Send => a.begin_send()
+        .Next => a.focus(a.next(a.windows[a.active].layout.focus,false))
+        .Float => { a.windows[a.active].layout.toggle_float(); a.reflow() }
+        .Zoom => { a.windows[a.active].layout.zoom = !a.windows[a.active].layout.zoom; a.reflow() }
+        .Close => a.menu(.Close)
+        .Sidebar => {
+            a.compact = !a.compact
+            for j in 0..a.windows.len() { a.arrange(j) }
+        }
+        .Scratchpad => {
+            if a.scratch.is_empty() || a.scratch[0].done { a.menu(.Profiles(.Scratchpad)) }
+            else { let _ = a.toggle_scratch(default_shell()) }
+        }
+        .ViewShortcut => a.viewer_shortcut()
+        .PickTemplate => a.queued = ["choose-template"]
+        .LoadTemplate(i) => a.queued = ["load-template","--",a.templates[i].clone()]
+        .Save => a.save_requested = true
+        .Untab => {
+            let id = a.windows[a.active].layout.focus
+            if a.windows[a.active].layout.ungroup(id) { a.reflow() }
+            else { a.status = "The pane is already a separate tile" }
+        }
+        .Reveal(id) => {
+            if a.locate(id) is .Some((j,_)) { a.activate(j); a.focus(id) }
+        }
+        .Switch(j) => a.activate(j)
+        .MoveTo(j) => a.move_current(j)
+        .WorkspaceMenu(mode) => {
+            if mode == .MoveTo && a.windows.len() == 1 { a.status = "Create a second workspace first" }
+            else { a.menu(mode) }
+        }
+    }
+}
+
+pub fn App.choose(mut a: App, index: u64) needs { Clipboard, pty.PtySys, std.os.Libc } {
+    let items = menu_items(a)
+    if index < items.len() { a.action(items[index].2) }
+}
+
+priv fn key_name(vk: u64) -> Option<vt.Key> {
+    match vk {
+        8 => .Some(.Backspace)
+        9 => .Some(.Tab)
+        13 => .Some(.Enter)
+        27 => .Some(.Escape)
+        33 => .Some(.PageUp)
+        34 => .Some(.PageDown)
+        35 => .Some(.End)
+        36 => .Some(.Home)
+        37 => .Some(.Left)
+        38 => .Some(.Up)
+        39 => .Some(.Right)
+        40 => .Some(.Down)
+        45 => .Some(.Insert)
+        46 => .Some(.Delete)
+        _ => if vk >= 112 && vk <= 123 { .Some(.F((vk-111).to_u8())) } else { .None }
+    }
+}
+
+pub fn App.typed(mut a: App, unit: u16) needs { pty.PtySys, std.os.Libc } {
+    if std.utf16.is_high_surrogate(unit) { a.high = unit; return }
+    let text = if std.utf16.is_low_surrogate(unit) && a.high != 0 {
+        std.utf16.utf16_to_utf8_lossy([a.high,unit])
+    } else { std.utf16.utf16_to_utf8_lossy([unit]) }
+    a.high = 0
+    if a.mode == .Scratch {
+        a.scratch[0].send(text)
+    } else if has_field(a.mode) {
+        a.edit_draft(text)
+    } else if a.mode == .Normal {
+        let i = a.current()
+        a.windows[a.active].panes[i].send(text)
+    }
+    a.dirty = true
+}
+
+pub fn App.click_dialog(mut a: App, button: DialogButton) needs { Clipboard, pty.PtySys, std.os.Libc } {
+    let vk: u64 = match button {
+        .Escape | .Cancel => 27
+        .PreviousHit => 38
+        .NextHit => 40
+        .NextFile | .PreviousFile | .ChangePane => 9
+        .Confirm | .Insert | .Run => 13
+    }
+    let _ = a.dialog_key(vk,vt.KeyMods { ctrl:button == .Run,shift:button == .PreviousFile })
+}
+
+priv fn App.dialog_key(mut a: App, vk: u64, mods: vt.KeyMods) -> bool needs { Clipboard, pty.PtySys, std.os.Libc } {
+    let shift = mods.shift
+    let ctrl = mods.ctrl
+    if a.mode == .ScratchPaste {
+        if vk == 13 { a.scratch[0].paste(a.draft,false) }
+        if vk == 13 || vk == 27 { a.draft.clear(); a.menu(.Scratch) }
+        return true
+    }
+    if a.mode == .Recover {
+        if mods.alt && vk == 115 { a.quit = true; return true }
+        if vk == 13 || vk == 27 { a.recovery_choice(vk == 13) }
+        return true
+    }
+    if vk == 27 { a.menu(.Normal); a.draft.clear(); return true }
+    if a.mode == .PreviewFile && vk == 9 {
+        a.queued = if shift { ["complete-file","back"] } else { ["complete-file"] }
+        return true
+    }
+    if has_field(a.mode) && a.field_key(vk,mods) { return true }
+    if is_picker(a.mode) {
+        if filter_field(a.mode) {
+            if (vk < 33 || vk > 36) && vk != 38 && vk != 40 && vk != 9 && vk != 13 { return ctrl }
+        }
+        let n = menu_items(a).len()
+        if n == 0 { return true }
+        if vk == 33 { a.choice = a.choice.saturating_sub(visible_rows(a)) }
+        if vk == 34 { a.choice = std.num.min(n-1,a.choice+visible_rows(a)) }
+        if vk == 35 { a.choice = n-1 }
+        if vk == 36 { a.choice = 0 }
+        if vk == 38 { a.choice = (a.choice+n-1)%n }
+        if vk == 40 || vk == 9 { a.choice = (a.choice+1)%n }
+        a.picker_start = first_row(a)
+        if vk == 13 { a.choose(a.choice) }
+        return true
+    }
+    if a.mode == .Find {
+        if vk == 13 || vk == 38 || vk == 40 || vk == 114 {
+            a.find_text(if shift || vk == 38 { -1 } else { 1 })
+            return true
+        }
+        if ctrl && vk == 67 { a.copy_selection(); return true }
+    }
+    if text_dialog(a.mode) {
+        if a.mode == .Send && (vk == 9 || vk == 38 || vk == 40) {
+            a.target = a.next_target(a.target,shift || vk == 38)
+            if a.target == a.windows[a.active].layout.focus { a.target = a.next_target(a.target,shift || vk == 38) }
+        } else if vk == 13 {
+            if a.mode == .SaveTemplate {
+                let name = a.draft.trim()
+                if !template_name_ok(name) { a.status = "Invalid template name"; return true }
+                a.queued = ["save-template","--",name.clone()]
+                a.reset_input()
+                return true
+            }
+            if a.mode == .Restore {
+                let name = a.draft.trim()
+                if !valid_name(name) || std.text.ascii_lower_str(name) == std.text.ascii_lower_str(a.name) {
+                    a.status = "Use a different session name with letters, numbers, - or _"
+                    return true
+                }
+                a.restore_copy = name
+                a.reset_input()
+                return true
+            }
+            if a.mode == .PreviewFile { a.submit_file(); return true }
+            if a.mode == .JobCommand {
+                let value = a.draft.trim()
+                if value.is_empty() { a.status = "Enter a command"; return true }
+                a.queued = ["run-shell","-b","--",value.clone()]
+                a.reset_input()
+                return true
+            }
+            if a.mode == .Title {
+                let i = a.current()
+                a.windows[a.active].panes[i].title = a.draft.trim()
+                a.reset_input()
+                return true
+            }
+            if a.mode == .Send { a.send_to(ctrl); return true }
+            let title = a.draft.trim()
+            let creating = a.mode == .NewWorkspace
+            if !title.is_empty() || !creating {
+                let err = a.rename_error(if creating { a.windows.len() } else { a.active },title)
+                if !err.is_empty() { a.status = err; return true }
+            }
+            if creating { a.menu(.Profiles(.Workspace)) }
+            else { a.windows[a.active].name = title; a.reset_input() }
+        }
+        else { return ctrl }
+        return true
+    }
+    if vk == 13 {
+        if a.mode == .CloseWorkspace { a.drop_workspace(a.active) }
+        else if a.mode == .Close { a.close_pane() }
+        if a.mode == .Paste {
+            let i = a.current()
+            a.windows[a.active].panes[i].paste(a.draft,false)
+        }
+        a.draft.clear()
+        a.menu(.Normal)
+    }
+    true
+}
+
+// True consumes the key before TranslateMessage so shortcuts never leak into a shell.
+priv fn viewer_key(vk: u64, mods: vt.KeyMods) -> bool {
+    // Keep Ctrl+Alt+M where it is delivered. Some Windows apps reserve it globally.
+    vk == 77 && mods.ctrl && mods.shift != mods.alt
+}
+
+pub fn App.key_down(mut a: App, msg: Message, mods: vt.KeyMods, right_alt: bool) -> bool needs { Win, Clipboard, pty.PtySys, std.os.Libc } {
+    if mods.alt && right_alt { return false } // Let TranslateMessage compose AltGr input.
+    if (msg.lp & 0x40000000) != 0 && viewer_key(msg.wp,mods) { return true }
+    a.handle_key(msg.wp,mods)
+}
+
+pub fn App.handle_key(mut a: App, vk: u64, mods: vt.KeyMods) -> bool needs { Win, Clipboard, pty.PtySys, std.os.Libc } {
+    let shift = mods.shift
+    let ctrl = mods.ctrl
+    let alt = mods.alt
+    if vk == 16 || vk == 17 || vk == 18 { return true }
+    a.dirty = true
+    a.status = ""
+    if (a.mode == .Normal || a.mode == .Prefix) && a.binding(vk,mods) { return true }
+    if viewer_key(vk,mods) && (a.mode == .Normal || a.mode == .Scratch) {
+        if a.mode == .Scratch { a.scratch[0].insert_view_command() }
+        else { a.viewer_shortcut() }
+        return true
+    }
+    if a.mode == .Scratch { return a.scratch_key(vk,mods) }
+    if a.mode == .Prefix {
+        a.menu(.Normal)
+        if arrow(vk) is .Some(dir) { a.navigate(dir,if ctrl || alt { .Resize } else if shift { .Swap } else { .Focus }); return true }
+        match vk {
+            219 if shift => a.swap_relative(true)
+            221 if shift => a.swap_relative(false)
+            219 => a.menu(.Find)
+            83 if ctrl => a.save_requested = true
+            53 if shift => a.action(.Choose(.Right))
+            55 if shift => a.menu(.CloseWorkspace)
+            67 => a.menu(.NewWorkspace)
+            188 => a.menu(.Rename)
+            87 => a.menu(.Windows)
+            78 => a.activate(a.step(false))
+            80 => a.activate(a.step(true))
+            76 => a.activate(a.last())
+            222 => a.action(.Choose(.Down))
+            79 => a.action(.Next)
+            90 => a.action(.Zoom)
+            88 => a.action(.Close)
+            77 => a.action(.Send)
+            68 => { hide_host(a.hwnd); a.hidden = true }
+            66 => { let i = a.current(); a.windows[a.active].panes[i].send("\x02") }
+            _ => {
+                if vk >= 48 && vk <= 57 {
+                    if a.slot(vk-48) is .Some(j) { a.activate(j) }
+                    else { a.status = "No such workspace" }
+                }
+            }
+        }
+        return true
+    }
+    if vk == 27 && ((a.drag is .Search) || (a.drag is .Field)) { release_pointer() }
+    if a.mode != .Normal { return a.dialog_key(vk,mods) }
+    if ctrl && !alt && !shift && vk == 115 { a.action(.Close); return true }
+    if ctrl && shift && vk == 70 { a.menu(.Find); return true }
+    if ctrl && shift && vk == 79 { a.menu(.Restore); return true }
+    if ctrl && shift && vk == 83 { a.save_requested = true; return true }
+    if alt && shift && vk == 82 { a.menu(.Title); return true }
+    if alt && shift && vk == 84 { a.action(.Untab); return true }
+    if alt && arrow(vk).is_some() {
+        if arrow(vk) is .Some(dir) { a.navigate(dir,if ctrl { .Swap } else if shift { .Resize } else { .Focus }) }
+        return true
+    }
+    if ctrl && vk == 9 { a.activate(a.step(shift)); return true }
+    if ctrl && shift && vk == 84 { a.action(.Choose(.Tab)); return true }
+    if ctrl && shift && vk == 78 { a.menu(.NewWorkspace); return true }
+    if alt && shift && vk == 77 { a.action(.WorkspaceMenu(.MoveTo)); return true }
+    if ctrl && vk == 66 { a.menu(.Prefix); return true }
+    if ctrl && !alt && vk == 67 {
+        let i = a.current()
+        if shift || a.windows[a.active].panes[i].term.selection().is_some() { a.copy_selection() }
+        else { a.windows[a.active].panes[i].send("\x03") }
+        return true
+    }
+    if !alt && ((ctrl && vk == 86) || (shift && vk == 45)) { a.paste_clip(); return true }
+    if ctrl && shift && vk == 80 { a.menu(.Menu); return true }
+    if alt {
+        match vk {
+            13 => {
+                if shift { a.action(.Launch { profile:alternate_shell(), split:.Auto }) }
+                else { a.action(.Choose(.Auto)) }
+            }
+            80 => a.menu(.Menu)
+            79 => a.action(.Choose(.Auto))
+            82 => a.action(.Choose(.Right))
+            68 => a.action(.Choose(.Down))
+            77 => a.action(.Send)
+            78 => a.action(.Next)
+            84 => a.action(.Choose(.Tab))
+            74 => a.menu(.Jobs)
+            83 => a.action(.Scratchpad)
+            33 | 34 => a.cycle_tab(vk == 33)
+            32 => a.action(.Float)
+            70 => a.action(.Zoom)
+            87 => a.action(.Close)
+            115 => a.quit = true
+            _ => {
+                if vk >= 48 && vk <= 56 && vk-48 < a.windows[a.active].panes.len() { a.focus(a.windows[a.active].panes[vk-48].id) }
+                else if vk >= 65 && vk <= 90 {
+                    let i = a.current()
+                    let data: Vec<u8> = [27, (vk+32).to_u8()]
+                    a.windows[a.active].panes[i].send(data)
+                }
+            }
+        }
+        return true
+    }
+    let i = a.current()
+    if shift && (vk == 33 || vk == 34) {
+        a.windows[a.active].panes[i].term.scroll(if vk == 33 { .PageUp } else { .PageDown })
+        return true
+    }
+    if a.windows[a.active].panes[i].done && vk == 13 { a.close_pane(); return true }
+    if key_name(vk) is .Some(key) {
+        let bytes = a.windows[a.active].panes[i].term.encode_key(vt.KeyEvent { key, mods: vt.KeyMods { shift, ctrl } }, .None)
+        a.windows[a.active].panes[i].send(bytes.view_of())
+        return true
+    }
+    false
+}

@@ -1,0 +1,90 @@
+namespace bloodmux
+
+priv fn run_cli(mut a: App, args: Vec<str>) -> str needs { Win, std.sys.Process, std.sys.Env, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    a.execute(std.json.encode(args))
+}
+
+test "named windows keep independent layouts and accept detached commands without switching" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys } {
+        let first = Session.open(1,.Empty)?
+        let a = input_app(move first)
+        a.open(.Empty,true)
+        a.windows[0].layout.toggle_float()
+        a.reflow()
+        let frame = a.windows[0].layout.area(2)
+        assert run_cli(mut a,["new-window","-dEP","-n","Build","-t","test:3"]) == "+test:3\n"
+        assert run_cli(mut a,["neww","-dn","Review","-P","-F","#{window_id} #{pane_id}","empty"]) == "+@2 %3\n"
+        assert run_cli(mut a,["lsw","-F","#{window_index} #{window_name} #{window_active}"]) == "+0 Shell 1\n1 Review 0\n3 Build 0\n"
+        assert run_cli(mut a,["splitw","-dhPt","test:Build.0","empty"]) == "+test:3.1\n"
+        assert run_cli(mut a,["resize-pane","-Z","-t",":Build.1"]) == "+"
+        assert a.active == 0 && a.windows[0].layout.is_float(2)
+        assert run_cli(mut a,["selectw","-t","Build"]) == "+"
+        assert a.active == 2 && a.windows[2].layout.zoom
+        assert run_cli(mut a,["prev"]) == "+"
+        assert a.active == 1
+        assert run_cli(mut a,["last"]) == "+"
+        assert a.active == 2
+        assert run_cli(mut a,["next-window","-t","test"]) == "+"
+        assert a.active == 0 && a.windows[0].layout.area(2) == frame
+        assert a.windows[0].layout.focus == 2 && !a.windows[0].layout.zoom
+        assert run_cli(mut a,["renamew","-t","test:@1","Build jobs"]) == "+"
+        assert run_cli(mut a,["display-message","-pt",":Build jobs.1","#{window_name} #{pane_id}"]) == "+Build jobs %4\n"
+        assert run_cli(mut a,["neww","-ESn","Build jobs"]) == "+"
+        assert a.active == 2 && a.windows.len() == 3
+        assert run_cli(mut a,["killw","-t",":1"]) == "+"
+        assert a.active == 1 && a.windows[1].number == 3
+        assert run_cli(mut a,["kill-window"]) == "+"
+        assert a.windows.len() == 1 && a.windows[0].name == "Shell" && !a.quit
+        a.shutdown()
+    }
+}
+
+test "session IDs follow transferred panes and background streams preserve the selected workspace" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys } {
+        let first = Session.open(1,.Empty)?
+        let a = input_app(move first)
+        assert run_cli(mut a,["neww","-dEn","Logs"]) == "+"
+        assert run_cli(mut a,["display-message","-I","-t",":Logs.0","aGVsbG8="]) == "+"
+        assert a.active == 0 && a.windows[1].activity
+        a.dirty = false
+        assert run_cli(mut a,["display-message","-I","-t","%1","IQ=="]) == "+"
+        assert !a.dirty
+        assert run_cli(mut a,["capture-pane","-pt","test:Logs.0"]).contains("hello!")
+        assert run_cli(mut a,["movep","-dhs",":Logs.0","-t",":Shell.0"]) == "+"
+        assert a.windows.len() == 1 && a.windows[0].layout.focus == 1
+        assert run_cli(mut a,["capture-pane","-pt","%1"]).contains("hello!")
+        assert run_cli(mut a,["display-message","-pt","%1"]) == "+test:0.1\n"
+        assert run_cli(mut a,["killp","-t","%0"]) == "+"
+        assert run_cli(mut a,["display-message","-pt","%1"]) == "+test:0.0\n"
+        assert run_cli(mut a,["neww","-dEP","-F","#{window_id} #{pane_id}"]) == "+@2 %2\n"
+        assert run_cli(mut a,["capture-pane","-pt","@1"]).starts_with("!")
+        assert run_cli(mut a,["killp","-t","%0"]).starts_with("!")
+        assert run_cli(mut a,["killp","-t",":0.0"]) == "+"
+        assert !a.quit && a.windows.len() == 1 && a.windows[0].number == 1
+        a.close_pane()
+        assert a.quit
+        a.shutdown()
+    }
+}
+
+test "failed workspace commands leave panes, focus and running session intact" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys } {
+        let first = Session.open(1,.Empty)?
+        let a = input_app(move first)
+        assert run_cli(mut a,["neww","-dEn","Other"]) == "+"
+        assert run_cli(mut a,["neww","-n","Other","empty"]).starts_with("!")
+        assert run_cli(mut a,["neww","-En","bad:name"]).starts_with("!")
+        assert run_cli(mut a,["kill-window","-a"]).starts_with("!")
+        assert run_cli(mut a,["move-pane","-s",":1.0","-t",":0.0","oops"]).starts_with("!")
+        assert run_cli(mut a,["neww","-Et","test:0"]).starts_with("!")
+        assert run_cli(mut a,["rename-window","Other"]).starts_with("!")
+        assert run_cli(mut a,["kill-window","-t","missing"]).starts_with("!")
+        assert run_cli(mut a,["selectw","-t","test:8"]).starts_with("!")
+        assert run_cli(mut a,["move-pane","-s","other:0.0","-t","test:1.0"]).starts_with("!")
+        for _ in 0..8 { a.open(.Empty,false) }
+        assert run_cli(mut a,["move-pane","-s",":1.0","-t",":0.0"]).starts_with("!")
+        assert a.windows[1].panes.len() == 1 && a.windows[0].panes.len() == 9
+        assert a.active == 0 && a.windows.len() == 2 && !a.quit
+        a.shutdown()
+    }
+}

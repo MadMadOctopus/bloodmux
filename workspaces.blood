@@ -1,0 +1,242 @@
+namespace bloodmux
+
+// One desktop host owns a session. Its tmux windows are independent workspaces.
+// number is the user-facing slot. IDs never change or get reused in this host.
+pub struct Workspace {
+    number: u64
+    id: u64
+    name: str
+    panes: Vec<Session>
+    layout: Layout
+    visited: u64 = 0
+    activity: bool = false
+}
+
+priv fn workspace(number: u64, id: u64, name: str, move first: Session) -> Workspace {
+    let focus = first.id
+    let panes = Vec.new_linear<Session>()
+    panes.push(move first)
+    Workspace { number,id,name:name.clone(),panes,layout:Layout { focus,tree:[Node { pane:focus }] } }
+}
+
+priv fn app_start(name: str, title: str, hwnd: u64, fonts: Fonts, move first: Session) -> App {
+    let windows = Vec.new_linear<Workspace>()
+    windows.push(workspace(0,0,title,move first))
+    windows[0].visited = 1
+    App { name:name.clone(),hwnd,fonts,windows,scratch:Vec.new_linear<Session>(),pipes:Vec.new_linear<Bridge>() }
+}
+
+pub fn Workspace.stop(move w: Workspace) needs { pty.PtySys, std.os.Libc } {
+    let Workspace { panes,.. } = move w
+    for s in move panes { s.stop() }
+}
+
+pub fn Workspace.index(w: Workspace, id: u64) -> u64 {
+    for i in 0..w.panes.len() {
+        if w.panes[i].id == id { return i }
+    }
+    w.panes.len()
+}
+
+pub fn Workspace.current(w: Workspace) -> u64 { w.index(w.layout.focus) }
+
+pub fn App.locate(a: App, id: u64) -> Option<(u64,u64)> {
+    for j in 0..a.windows.len() {
+        let i = a.windows[j].index(id)
+        if i < a.windows[j].panes.len() { return .Some((j,i)) }
+    }
+    .None
+}
+
+pub fn App.slot(a: App, number: u64) -> Option<u64> {
+    for j in 0..a.windows.len() {
+        if a.windows[j].number == number { return .Some(j) }
+    }
+    .None
+}
+
+pub fn App.named(a: App, name: str) -> Option<u64> {
+    for j in 0..a.windows.len() {
+        if a.windows[j].name == name { return .Some(j) }
+    }
+    .None
+}
+
+pub fn App.free_slot(a: App) -> u64 {
+    for j in 0..a.windows.len() {
+        if a.windows[j].number != j { return j }
+    }
+    a.windows.len()
+}
+
+priv fn window_name_ok(name: str) -> bool {
+    !name.is_empty() && name.len() <= 96 && name.trim() == name && safe_line(name)
+        && !name.contains(":") && !name.contains(".") && !name.starts_with("@")
+        && !name.starts_with("%") && !name.starts_with("=") && name != "+" && name != "-" && name != "!"
+}
+
+pub fn App.rename_error(a: App, j: u64, title: str) -> str {
+    if !window_name_ok(title) { return "Invalid workspace name" }
+    if a.named(title) is .Some(k) { if j != k { return "Workspace name already in use" } }
+    ""
+}
+
+pub fn App.last(a: App) -> u64 {
+    let recent = a.active
+    for j in 0..a.windows.len() {
+        if j != a.active && (recent == a.active || a.windows[j].visited > a.windows[recent].visited) { recent = j }
+    }
+    recent
+}
+
+pub fn App.step(a: App, back: bool) -> u64 {
+    let n = a.windows.len()
+    (a.active + (if back { n-1 } else { 1 }))%n
+}
+
+pub fn App.reset_input(mut a: App) {
+    a.menu(.Normal)
+    a.drag = .None
+    a.high = 0
+    a.draft.clear()
+}
+
+pub fn App.activate(mut a: App, j: u64) {
+    if j >= a.windows.len() { return }
+    a.reset_input()
+    // A snapshot duplicates visible text. The VT buffer owns scrollback
+    // and selection, and can regenerate it on the next switch.
+    if a.active != j && a.active < a.windows.len() {
+        for pane in mut a.windows[a.active].panes { pane.frame = vt.Snapshot.empty() }
+    }
+    a.active = j
+    a.tick += 1
+    a.windows[j].visited = a.tick
+    a.windows[j].activity = false
+}
+
+pub fn App.changed(mut a: App, j: u64) {
+    if a.mode == .Jobs { a.dirty = true }
+    if j == a.active { a.dirty = true }
+    else if !a.windows[j].activity {
+        a.windows[j].activity = true
+        a.dirty = true
+    }
+}
+
+pub fn App.arrange(mut a: App, j: u64) needs { pty.PtySys } {
+    if a.mode == .Find && j == a.active && a.windows[j].layout.focus != a.find_pane { a.reset_input() }
+    let left = sidebar_width(a)+GAP
+    let bounds = Rect { x:left,y:GAP,w:std.num.max(0,a.w-left-GAP),h:std.num.max(0,a.h-GAP-FOOT) }
+    a.windows[j].layout.arrange(bounds)
+    for s in mut a.windows[j].panes {
+        s.resize(a.windows[j].layout.content(s.id),a.fonts.cw,a.fonts.ch)
+    }
+    a.dirty = true
+}
+
+pub fn App.create_workspace(mut a: App, number: u64, title: str, profile: Profile, detached: bool) -> Option<u64> needs { pty.PtySys } {
+    a.create_in(number,title,profile,detached,"")
+}
+
+pub fn App.create_in(mut a: App, number: u64, title: str, profile: Profile, detached: bool, cwd: str) -> Option<u64> needs { pty.PtySys } {
+    if number > 2147483647 { a.status = "Window index too large"; return .None }
+    if a.slot(number).is_some() { a.status = "Workspace index already in use"; return .None }
+    let name = title.clone()
+    if name.is_empty() {
+        let n = number
+        name = "Workspace $n"
+        while a.named(name).is_some() { n += 1; name = "Workspace $n" }
+    }
+    let err = a.rename_error(a.windows.len(),name)
+    if !err.is_empty() { a.status = err; return .None }
+    let first = open_related(a.next_id,profile,cwd,a.windows[a.active].panes[a.current()],a.launch_dir) catch {
+        std.sys.IoError { kind,.. } => { a.status = launch_error(profile,kind,cwd); return .None }
+    }
+    .Some(a.add_window(number,name,move first,detached))
+}
+
+pub fn App.add_window(mut a: App, number: u64, name: str, move first: Session, detached: bool) -> u64 needs { pty.PtySys } {
+    a.insert_workspace(workspace(number,a.next_window,name,move first),detached)
+}
+
+pub fn App.insert_workspace(mut a: App, move fresh: Workspace, detached: bool) -> u64 needs { pty.PtySys } {
+    let number = fresh.number
+    let j = a.windows.len()
+    a.next_id += fresh.panes.len()
+    a.windows.push(move fresh)
+    a.next_window += 1
+    while j > 0 && a.windows[j-1].number > number {
+        a.windows.swap(j-1,j)
+        j -= 1
+    }
+    if a.active >= j { a.active += 1 }
+    a.arrange(j)
+    if !detached { a.activate(j) }
+    j
+}
+
+pub fn App.drop_workspace(mut a: App, j: u64) needs { pty.PtySys, std.os.Libc } {
+    if a.windows.len() == 1 { a.quit = true; return }
+    let selected = j == a.active
+    let next = if selected { a.last() } else { a.active }
+    let old = a.windows.remove(j) ?? return
+    for p in mut old.panes { a.archive_job(mut p) }
+    old.stop()
+    a.active = if next > j { next-1 } else { next }
+    if selected || a.mode != .Normal { a.activate(a.active) }
+    a.dirty = true
+}
+
+pub fn App.remove_pane(mut a: App, j: u64, i: u64) needs { pty.PtySys, std.os.Libc } {
+    if a.windows[j].panes.len() == 1 { a.drop_workspace(j); return }
+    let s = a.windows[j].panes.remove(i) ?? return
+    a.windows[j].layout.detach(s.id)
+    a.archive_job(mut s)
+    s.stop()
+    if j == a.active || a.mode == .Send { a.reset_input() }
+    a.arrange(j)
+}
+
+// Transfer ownership of the running PTY, VT state and stable ID. Pipes follow the ID.
+pub fn App.move_pane(mut a: App, src: u64, i: u64, dst: u64, target: u64, options: SplitOptions) -> str needs { pty.PtySys, std.os.Libc } {
+    if src == dst { return "Choose another workspace" }
+    if a.windows[dst].panes.len() >= MAX_PANES { return "Destination has nine panes" }
+    let pane = a.windows[src].panes.remove(i) ?? return "No such pane"
+    let id = pane.id
+    let old = a.windows[dst].layout.focus
+    a.windows[dst].panes.push(move pane)
+    a.windows[dst].layout.focus = target
+    a.windows[dst].layout.split(id,options.across)
+    if options.detached { a.windows[dst].layout.select(old) }
+    a.arrange(dst)
+    if !options.detached || (src == a.active && a.windows[src].panes.is_empty()) { a.activate(dst) }
+    else { a.reset_input() }
+    if a.windows[src].panes.is_empty() { a.drop_workspace(src) }
+    else { a.windows[src].layout.detach(id); a.arrange(src) }
+    ""
+}
+
+priv fn text_dialog(mode: Mode) -> bool {
+    mode == .SaveTemplate || mode == .Send || mode == .NewWorkspace || mode == .Rename || mode == .Find || mode == .Title || mode == .JobCommand || mode == .PreviewFile || mode == .Restore
+}
+
+pub fn App.next_target(a: App, id: u64, back: bool) -> u64 {
+    let .Some((j,i)) = a.locate(id) else { return a.windows[a.active].layout.focus }
+    let n = a.windows.len()
+    if back {
+        if i > 0 { return a.windows[j].panes[i-1].id }
+        let k = (j+n-1)%n
+        return a.windows[k].panes[a.windows[k].panes.len()-1].id
+    }
+    if i+1 < a.windows[j].panes.len() { return a.windows[j].panes[i+1].id }
+    a.windows[(j+1)%n].panes[0].id
+}
+
+pub fn App.move_current(mut a: App, dst: u64) needs { pty.PtySys, std.os.Libc } {
+    if dst == a.active || dst >= a.windows.len() { return }
+    let id = a.windows[dst].layout.focus
+    let across = a.windows[dst].layout.area(id).wide()
+    let err = a.move_pane(a.active,a.current(),dst,id,SplitOptions { across })
+    a.status = err
+}

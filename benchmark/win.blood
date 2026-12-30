@@ -1,0 +1,104 @@
+namespace muxbench
+
+// Windows x64. PROCESS_MEMORY_COUNTERS_EX uses native-size byte counts.
+@repr(C)
+pub struct Memory {
+    size: u32 = 80
+    faults: u32 = 0
+    peak: u64 = 0
+    resident: u64 = 0
+    peak_paged: u64 = 0
+    paged: u64 = 0
+    peak_nonpaged: u64 = 0
+    nonpaged: u64 = 0
+    pagefile: u64 = 0
+    peak_pagefile: u64 = 0
+    private_bytes: u64 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Bounds {
+    x: i32 = 0
+    y: i32 = 0
+    w: i32 = 0
+    h: i32 = 0
+}
+
+pub extern service Native {
+    fn absolute(@ptr name: [u16], size: u32, @ptr mut buf: [u16], tail: u64) -> u32 = "GetFullPathNameW"
+    fn module(handle: u64, @ptr mut buf: [u16], size: u32) -> u32 = "GetModuleFileNameW"
+    fn env(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW"
+    fn event(sa: u64, manual: i32, set: i32, @ptr name: [u16]) -> u64 = "CreateEventW"
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn signal(handle: u64) -> i32 = "SetEvent"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn sleep(ms: u32) = "Sleep"
+    fn input(which: i32) -> u64 = "GetStdHandle"
+    fn read(handle: u64, @ptr mut buf: [u16], count: u32, mut got: u32, options: u64) -> i32 = "ReadConsoleW"
+    fn open(rights: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    fn times(handle: u64, mut created: u64, mut ended: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes"
+    fn memory(handle: u64, mut info: Memory, size: u32) -> i32 = "K32GetProcessMemoryInfo"
+    fn next(parent: u64, after: u64, class_name: u64, title: u64) -> u64 = "FindWindowExW"
+    fn owner(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    fn visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn minimized(hwnd: u64) -> i32 = "IsIconic"
+    fn client(hwnd: u64, mut bounds: Bounds) -> i32 = "GetClientRect"
+    fn dpi(hwnd: u64) -> u32 = "GetDpiForWindow"
+    fn resize(hwnd: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+}
+
+priv fn absolute(name: str) -> str needs { Native } {
+    let buf = Vec.filled<u16>(32768,0)
+    let n = if name == "" { Native.module(0,mut buf,32768) }
+        else { Native.absolute(std.sys.utf8_to_utf16_nul(name),32768,mut buf,0) }
+    if n == 0 || n >= 32768 { return "" }
+    std.sys.utf16_slice_to_utf8(buf) ?? ""
+}
+
+priv fn put(key: str, value: str) -> bool needs { Native } {
+    Native.env(std.sys.utf8_to_utf16_nul(key),std.sys.utf8_to_utf16_nul(value)) != 0
+}
+
+// Identify a real, non-minimized top-level window of ONLY the new host PID.
+// No polling of the mux CLI, which would add extra work to its event loop.
+priv fn window(pid: u32) -> u64 needs { Native } {
+    let start = std.perf.now_ns()
+    while std.perf.now_ns()-start < 10000000000 {
+        let hwnd: u64 = 0
+        loop {
+            hwnd = Native.next(0,hwnd,0,0)
+            if hwnd == 0 { break }
+            let owner: u32 = 0
+            let _ = Native.owner(hwnd,mut owner)
+            if owner != pid || Native.visible(hwnd) == 0 || Native.minimized(hwnd) != 0 { continue }
+            let r = Bounds {}
+            if Native.client(hwnd,mut r) != 0 && r.w > 0 && r.h > 0 { return hwnd }
+        }
+        Native.sleep(1)
+    }
+    0
+}
+
+// Synchronization only. The only route for a payload is the mux's send command.
+priv const READY: u64 = 0
+priv const LISTENING: u64 = 1
+priv const WARM: u64 = 2
+priv const GO: u64 = 3
+priv const ACK: u64 = 4
+priv const SENT: u64 = 5
+priv const RECEIVED: u64 = 6
+
+priv fn gates(session: str) -> Vec<u64> needs { Native } {
+    let v: Vec<u64> = []
+    for i in 0..7 {
+        let h = Native.event(0,0,0,std.sys.utf8_to_utf16_nul("Local\\MuxBench-$session-$i"))
+        if h == 0 { close_gates(v); return [] }
+        v.push(h)
+    }
+    v
+}
+
+priv fn close_gates(v: Vec<u64>) needs { Native } {
+    for h in v { let _ = Native.close(h) }
+}

@@ -1,0 +1,124 @@
+namespace bloodmux
+
+@derive(Copy, Eq)
+pub enum Profile { Bash, Sh, Zsh, Fish, Empty }
+
+priv fn default_shell() -> Profile { .Bash }
+priv fn alternate_shell() -> Profile { .Sh }
+priv fn job_profile() -> Profile { .Sh }
+
+priv fn shell_profile(word: str) -> Option<Profile> {
+    match word {
+        "" | "bash" | "/bin/bash" | "/usr/bin/bash" => .Some(.Bash)
+        "sh" | "/bin/sh" | "/usr/bin/sh" => .Some(.Sh)
+        "zsh" | "/bin/zsh" | "/usr/bin/zsh" => .Some(.Zsh)
+        "fish" | "/usr/bin/fish" => .Some(.Fish)
+        "empty" => .Some(.Empty)
+        _ => .None
+    }
+}
+
+priv fn profile_key(p: Profile) -> str {
+    match p {
+        .Bash => "bash"
+        .Sh => "sh"
+        .Zsh => "zsh"
+        .Fish => "fish"
+        .Empty => "empty"
+    }
+}
+
+pub fn Profile.name(p: Profile) -> str {
+    if p == .Empty { "Stream" } else { profile_key(p) }
+}
+
+priv fn shell_choices(split: Split) -> Vec<(str,str,Action)> {
+    [
+        ("Bash","/bin/bash",.Launch { profile:.Bash,split }),
+        ("POSIX shell","/bin/sh",.Launch { profile:.Sh,split }),
+        ("Zsh","/usr/bin/zsh",.Launch { profile:.Zsh,split }),
+        ("Fish","/usr/bin/fish",.Launch { profile:.Fish,split })
+    ]
+}
+
+priv fn directory_ok(profile: Profile, path: str) -> bool {
+    path.is_empty() || (profile != .Empty && path.starts_with("/") && path.len() <= 4096 && safe_line(path))
+}
+
+priv fn reported_dir(profile: Profile, report: str) -> str {
+    if report.len() > 16384 { return "" }
+    let path = if report.starts_with("file://") {
+        let at = report.find_from("/",7) ?? return ""
+        let decoded = ""
+        std.enc.push_percent_decode(mut decoded,report[at..report.len()]) catch { std.Malformed { .. } => return "" }
+        move decoded
+    } else { report.clone() }
+    if directory_ok(profile,path) { path } else { "" }
+}
+
+priv fn pane_path(s: Session, base: str) -> str {
+    let path = s.cwd()
+    if s.profile == .Empty || path.starts_with("/") || base.is_empty() { return path }
+    if path.is_empty() { return base.clone() }
+    std.path.normalize(std.path.join_in(.Posix,base,path))
+}
+
+priv fn inherited_dir(source: Profile, dest: Profile, path: str) -> str {
+    if source == .Empty || !directory_ok(dest,path) { return "" }
+    path.clone()
+}
+
+priv fn launch_error(profile: Profile, kind: std.sys.IoKind, cwd: str) -> str {
+    "Cannot start ${profile.name()} $cwd ($kind)"
+}
+
+priv fn launch_pane(id: u64, profile: Profile, cwd: str, command: str) -> Session needs { pty.PtySys } fails { std.sys.IoError } {
+    if !safe_line(cwd) || cwd.len() > 4096 { fail std.sys.io(std.sys.IoKind.Invalid,"cwd") }
+    let job = !command.is_empty()
+    let children = if profile != .Empty {
+        let exe = match profile {
+            .Bash => "/bin/bash"
+            .Zsh => "/usr/bin/zsh"
+            .Fish => "/usr/bin/fish"
+            _ => "/bin/sh"
+        }
+        let args: Vec<str> = if job { ["-c",command.clone()] } else { ["-i"] }
+        let child = pty.Pty.spawn(exe,args,pty.SpawnOptions {
+            size: pty.WinSize.new(30,100)
+            cwd:cwd.clone()
+            env:.Overlay { set:[("BLOODMUX_PANE","%${id-1}"),("TERM","xterm-256color"),("COLORTERM","truecolor")] }
+        })?
+        let list = Vec.new_linear<pty.Pty>()
+        list.push(move child)
+        move list
+    } else { Vec.new_linear<pty.Pty>() }
+    Session { id,profile,children,start_dir:cwd.clone(),job,term:vt.Terminal.new(30,100),
+        frame:vt.Snapshot.empty(),input:std.bytes.Bytes.new() }
+}
+
+priv fn pipe_command(shell: str) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c",shell.clone()]
+    cmd
+}
+
+priv fn client_file(path: str) -> str { path.clone() }
+
+pub fn App.file_folder(a: App, i: u64) -> str {
+    let pane = a.windows[a.active].panes[i]
+    if pane.profile == .Empty {
+        for preview in a.previews {
+            if preview.pane == pane.id { return std.path.parent_in(.Posix,preview.path) ?? "" }
+        }
+        return a.launch_dir.clone()
+    }
+    pane_path(pane,a.launch_dir)
+}
+
+priv fn local_file_path(base: str, name: str) -> str {
+    if !safe_line(name) { return "" }
+    if name.starts_with("/") { return std.path.normalize(name) }
+    if !base.starts_with("/") { return "" }
+    if name.is_empty() { return base.clone() }
+    std.path.normalize(std.path.join_in(.Posix,base,name))
+}

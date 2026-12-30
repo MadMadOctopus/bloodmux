@@ -1,0 +1,249 @@
+namespace bloodmux
+
+@derive(Copy, Eq)
+pub enum Mode { Normal, Menu, Profiles(Split), Send, Close, Prefix, Paste, Windows, MoveTo, NewWorkspace, Rename, CloseWorkspace, Find, Title, Jobs, PreviewFile, JobCommand, Restore, Recover, SaveTemplate, Templates, Scratch, ScratchPaste }
+
+@derive(Copy, Eq)
+pub enum Split { Auto, Right, Down, Workspace, Tab, Scratchpad }
+
+@derive(Copy)
+pub struct SplitOptions {
+    across: bool
+    detached: bool = false
+    tab: bool = false
+}
+
+@derive(Copy)
+pub enum Drag {
+    None
+    Button(DialogButton)
+    Search { dx: i32, dy: i32 }
+    Divider(u64)
+    Move { id: u64 }
+    Float(FloatDrag)
+    Field
+    Select(vt.AbsPoint)
+}
+
+@derive(Copy)
+pub struct Fonts {
+    regular: u64
+    bold: u64
+    label: u64
+    heading: u64
+    cw: i32
+    ch: i32
+}
+
+pub struct App {
+    name: str
+    launch_dir: str = ""
+    buffer: str = ""
+    pipes: Vec<Bridge>
+    hwnd: u64
+    hidden: bool = false
+    renderer: str = "pending"
+    next_id: u64 = 2
+    fonts: Fonts
+    scratch: Vec<Session>
+    windows: Vec<Workspace>
+    active: u64 = 0
+    next_window: u64 = 1
+    tick: u64 = 1
+    w: i32 = 0
+    h: i32 = 0
+    compact: bool = false
+    mode: Mode = .Normal
+    choice: u64 = 0
+    picker_start: u64 = 0
+    find_count: u64 = 0
+    find_pane: u64 = 0
+    find_position: Option<Rect> = .None
+    prefs: Preferences = Preferences {}
+    queued: Vec<str> = []
+    config_file: str = ""
+    config_stamp: i64 = 0
+    config_poll: u64 = 0
+    archive: Vec<PastJob> = []
+    templates: Vec<str> = []
+    recovery: Recovery = Recovery {}
+    save_requested: bool = false
+    restore_copy: str = ""
+    files: FileInput = FileInput {}
+    previews: Vec<Preview> = []
+    log: EventLog = EventLog {}
+    editor: FieldEditor = FieldEditor {}
+    drag: Drag = .None
+    mx: i32 = 0
+    my: i32 = 0
+    high: u16 = 0
+    target: u64 = 0
+    draft: str = ""
+    status: str = ""
+    dirty: bool = true
+    quit: bool = false
+}
+
+pub fn App.index(a: App, id: u64) -> u64 {
+    a.windows[a.active].index(id)
+}
+
+pub fn App.current(a: App) -> u64 { a.index(a.windows[a.active].layout.focus) }
+
+pub fn App.next(a: App, id: u64, backwards: bool) -> u64 {
+    let n = a.windows[a.active].panes.len()
+    let step = if backwards { n-1 } else { 1 }
+    a.windows[a.active].panes[(a.index(id)+step)%n].id
+}
+
+pub fn App.reflow(mut a: App) needs { pty.PtySys } {
+    a.arrange(a.active)
+}
+
+pub fn App.focus(mut a: App, id: u64) needs { pty.PtySys } {
+    if id == 0 || a.index(id) == a.windows[a.active].panes.len() { return }
+    a.windows[a.active].layout.select(id)
+    a.status = ""
+    a.reflow()
+}
+
+pub fn App.open(mut a: App, profile: Profile, across: bool) needs { pty.PtySys } {
+    a.split_at(a.active,a.windows[a.active].layout.focus,profile,SplitOptions { across })
+}
+
+pub fn App.split_at(mut a: App, j: u64, target: u64, profile: Profile, options: SplitOptions) needs { pty.PtySys } {
+    a.split_in(j,target,profile,options,"")
+}
+
+pub fn App.split_in(mut a: App, j: u64, target: u64, profile: Profile, options: SplitOptions, cwd: str) needs { pty.PtySys } {
+    if a.windows[j].panes.len() >= MAX_PANES { a.status = "Nine terminals open. Close one or start another workspace."; return }
+    let id = a.next_id
+    let parent = a.windows[j].index(target)
+    if parent >= a.windows[j].panes.len() { a.status = "No such pane"; return }
+    let s = open_related(id,profile,cwd,a.windows[j].panes[parent],a.launch_dir) catch {
+        std.sys.IoError { kind,.. } => { a.status = launch_error(profile,kind,cwd); return }
+    }
+    a.windows[j].panes.push(move s)
+    a.next_id += 1
+    let old = a.windows[j].layout.focus
+    let zoomed = a.windows[j].layout.zoom
+    a.windows[j].layout.focus = target
+    a.windows[j].layout.split(id,options.across)
+    if options.tab {
+        let grouped = a.windows[j].layout.group(id,target)
+        assert grouped
+        a.windows[j].layout.zoom = zoomed
+    }
+    if options.detached { a.windows[j].layout.select(old) }
+    a.status = ""
+    a.arrange(j)
+}
+
+pub fn App.close_pane(mut a: App) needs { pty.PtySys, std.os.Libc } {
+    a.remove_pane(a.active,a.current())
+}
+
+pub fn App.menu(mut a: App, mode: Mode) {
+    if (a.drag is .Button) || (a.drag is .Search) || (a.drag is .Field) { a.drag = .None }
+    if a.mode == .PreviewFile || mode == .PreviewFile { a.files = FileInput {} }
+    if mode == .PreviewFile { a.files.base = a.file_folder(a.current()) }
+    a.mode = mode
+    a.editor = FieldEditor {}
+    if filter_field(mode) || mode == .Send { a.draft.clear() }
+    a.picker_start = 0
+    a.choice = if mode == .Windows { a.active } else { 0 }
+    if mode == .SaveTemplate || mode == .Rename { a.draft = a.windows[a.active].name.clone() }
+    if mode == .NewWorkspace || mode == .PreviewFile || mode == .JobCommand { a.draft.clear() }
+    if mode == .Restore {
+        a.draft = if a.name.len() <= 43 { "${a.name}-copy" } else { "restored" }
+    }
+    if mode == .Title {
+        a.draft = a.windows[a.active].panes[a.current()].title.clone()
+    }
+    if mode == .Find {
+        a.find_position = .None
+        a.find_pane = a.windows[a.active].layout.focus
+        let selected = a.windows[a.active].panes[a.current()].term.selected_text()
+        a.draft = if selected.len() <= 256 && safe_line(selected) { selected } else { "" }
+        a.find_text(0)
+    }
+    if text_dialog(mode) { a.select_field() }
+    a.status = ""
+    a.dirty = true
+}
+
+// Only an explicit submit action appends Return. Paste uses the target's VT modes.
+priv fn safe_line(s: str) -> bool {
+    for c in s.chars() {
+        let v: u32 = c
+        if v < 32 || (v >= 127 && v <= 159) { return false }
+    }
+    true
+}
+
+pub fn App.begin_send(mut a: App) {
+    if a.windows.len() == 1 && a.windows[a.active].panes.len() < 2 { a.status = "Open a second pane to send text"; return }
+    a.menu(.Send)
+    a.target = a.next_target(a.windows[a.active].layout.focus,false)
+    let i = a.current()
+    let selected = a.windows[a.active].panes[i].term.selected_text()
+    a.draft = if safe_line(selected) && selected.len() <= 4096 { selected } else { "" }
+    a.position_field(a.draft.len(),false)
+}
+
+pub fn App.send_to(mut a: App, submit: bool) needs { pty.PtySys, std.os.Libc } {
+    if a.draft.is_empty() || !safe_line(a.draft) { return }
+    let id = a.target
+    let .Some((j,i)) = a.locate(id) else { a.reset_input(); a.status = "Target is closed"; return }
+    if a.windows[j].panes[i].done { a.status = "Target is closed"; return }
+    a.windows[j].panes[i].paste(a.draft, submit)
+    a.menu(.Normal)
+    let target = "${a.windows[j].name}.$i"
+    a.status = if submit { "Sent text and Enter to $target" } else { "Inserted text in $target" }
+    a.draft.clear()
+}
+
+pub fn App.copy_selection(mut a: App) needs { Clipboard } {
+    let i = a.current()
+    let text = a.windows[a.active].panes[i].term.selected_text()
+    if text.is_empty() { a.status = "Select text to copy"; return }
+    if Clipboard.write(a.hwnd,text) {
+        a.windows[a.active].panes[i].term.clear_selection()
+        a.status = "Copied selection"
+    } else { a.status = "Could not copy to clipboard" }
+}
+
+pub fn App.paste_clip(mut a: App) needs { Clipboard, pty.PtySys, std.os.Libc } {
+    let i = a.current()
+    if !has_field(a.mode) && (a.windows[a.active].panes[i].profile == .Empty || a.windows[a.active].panes[i].done) {
+        a.status = "This pane does not accept input"
+        return
+    }
+    let text = Clipboard.read(a.hwnd)
+    if text.is_empty() { a.status = "No clipboard text available"; return }
+    if has_field(a.mode) {
+        a.edit_draft(text)
+        return
+    }
+    if !safe_line(text) {
+        a.menu(.Paste)
+        a.draft = text
+        return
+    }
+    a.windows[a.active].panes[i].paste(text,false)
+}
+
+pub fn App.shutdown(move a: App) needs { Win, pty.PtySys, std.os.Libc, std.sys.Process } {
+    let App { hwnd, windows, fonts, pipes, scratch, .. } = move a
+    close_host(hwnd,fonts)
+    for pane in move scratch { pane.stop() }
+    for w in move windows { w.stop() }
+    for b in move pipes { b.finish() }
+}
+
+test "send never accepts embedded return, newline or escape" {
+    assert safe_line("hello 世界")
+    assert !safe_line("hello\r")
+    assert !safe_line("a\nb")
+    assert !safe_line("\x1b[2J")
+}

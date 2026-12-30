@@ -1,0 +1,110 @@
+namespace bloodmux
+
+test "find opens in the bottom pane header, drags independently and redocks on double click" {
+    provide { std.sys.Host, Win, Clipboard.Live, std.os.Libc, pty.PtySys } {
+        let a = input_app(Session.open(1,.Empty)?)
+        a.open(.Empty,false)
+        a.windows[0].panes[0].term.feed_str("upper needle")
+        a.windows[0].panes[1].term.feed_str("needle at the top\r\nnext NEEDLE")
+        let layout = a.windows[0].layout
+        let bottom = layout.area(2)
+        let body = layout.content(2)
+        let rows = a.windows[0].panes[1].term.rows()
+        assert a.handle_key(70,vt.KeyMods { ctrl:true,shift:true })
+        a.edit_draft("needle")
+        let r = find_box(a)
+        assert bottom.has(r.x,r.y) && r.y+r.h <= body.y && r.x+r.w <= bottom.x+bottom.w
+        assert a.find_count == 2 && a.windows[0].panes[1].term.selected_text() == "NEEDLE"
+        let grip = find_grip(r)
+        a.down(grip.x+8,grip.y+10)
+        a.motion(grip.x-82,grip.y-150)
+        a.up(grip.x-82,grip.y-150)
+        let moved = find_box(a)
+        assert moved.x == r.x-90 && moved.y == r.y-160
+        assert a.mode == .Find && a.windows[0].layout.focus == 2 && a.windows[0].panes[1].term.rows() == rows
+        let prev = dialog_buttons(.Find,moved)[0].1
+        click_at(mut a,prev.x+10,prev.y+10)
+        assert a.windows[0].panes[1].term.selected_text() == "needle"
+        assert a.windows[0].panes[0].term.selection().is_none()
+        a.event(Message { code:0x203,wp:1,lp:screen_point(moved.x+9,moved.y+9) })
+        assert find_box(a) == r
+        a.down(r.x+8,r.y+8)
+        a.up(-800,2500)
+        let edge = find_box(a)
+        assert edge.x == 0 && edge.y+edge.h == a.h
+        let esc = dialog_buttons(.Find,edge)[2].1
+        click_at(mut a,esc.x+5,esc.y+5)
+        assert a.mode == .Normal
+        assert run_cli(mut a,["find","-t","%0","upper"]) == "+"
+        assert a.find_count == 1 && find_box(a).y < bottom.y && a.find_position.is_none()
+        a.shutdown()
+    }
+}
+
+test "search controls stay inside narrow, floating and zoomed headers" {
+    provide { std.sys.Host, Win, Clipboard.Live, std.os.Libc, pty.PtySys } {
+        let a = input_app(Session.open(1,.Empty)?)
+        a.open(.Empty,true)
+        for width in [360i32,540,900,1420] {
+            a.w = width
+            a.reflow()
+            a.menu(.Find)
+            let r = find_box(a)
+            let tile = a.windows[0].layout.area(2)
+            assert tile.has(r.x,r.y) && tile.has(r.x+r.w-1,r.y+r.h-1)
+            assert r.y+r.h <= a.windows[0].layout.content(2).y
+            for (_,button) in dialog_buttons(.Find,r) {
+                assert r.has(button.x,button.y) && r.has(button.x+button.w-1,button.y+button.h-1)
+            }
+            a.menu(.Normal)
+        }
+        a.action(.Float)
+        a.menu(.Find)
+        let f = find_box(a)
+        assert a.windows[0].layout.area(2).has(f.x,f.y)
+        assert f.y+f.h <= a.windows[0].layout.content(2).y
+        a.action(.Zoom)
+        a.menu(.Find)
+        let z = find_box(a)
+        assert z.y+z.h <= a.windows[0].layout.content(2).y && z.y < f.y
+        assert run_cli(mut a,["select-pane","-t","%0"]) == "+"
+        assert a.mode == .Normal
+        a.shutdown()
+    }
+}
+
+test "PowerShell 7 discovery ignores relative roots and reports a missing executable" {
+    provide { std.sys.Host } {
+        let path = "C:\\Windows\\System32"
+        assert pwsh_path(path,[".","..",""]) == path
+        assert launch_error(.Pwsh,.NotFound,"").contains("pwsh.exe")
+        assert !launch_error(.PowerShell,.NotFound,"").contains("pwsh.exe")
+    }
+}
+
+test "find renders within the lower tile and follows the mouse" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Win, Direct, FrameTest, std.os.Libc, pty.PtySys, Clipboard.Live } {
+            assert find_grip(Rect { w:320,h:32 }).w >= 14
+            if std.sys.Env.var("BLOODMUX_PREVIEW") == .Some("1") {
+                let a = app_start("demo","Shell",0,make_fonts(0),Session.open(1,.Empty)?)
+                a.w = 1164
+                a.h = 711
+                a.reflow()
+                a.open(.Empty,false)
+                a.windows[0].panes[0].title = "WSL"
+                a.windows[0].panes[0].term.feed_str("\x1b[1;32mdev@workstation\x1b[0m $ pwd\r\n/home/dev\r\n$ ")
+                a.windows[0].panes[1].title = "PowerShell 7"
+                a.windows[0].panes[1].term.feed_str("PowerShell 7\r\nPS > Write-Output 'Build complete'\r\nBuild complete\r\nPS > ")
+                assert run_cli(mut a,["find","-t","%1","Build"]) == "+"
+                assert (try snapshot_test(mut a,".tools/find-lower.bmp")).is_ok()
+                let r = find_box(a)
+                a.down(r.x+7,r.y+8)
+                a.motion(315,202)
+                a.up(315,202)
+                assert (try snapshot_test(mut a,".tools/find-moved.bmp")).is_ok()
+                a.shutdown()
+            }
+        }
+    }
+}

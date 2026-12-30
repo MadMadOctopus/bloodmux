@@ -1,0 +1,255 @@
+namespace bloodmux
+
+// Offsets are UTF-8 byte positions. Both input paths move by whole graphemes.
+@derive(Copy)
+pub struct FieldEditor {
+    anchor: u64 = 0
+    caret: u64 = 0
+    scroll: i32 = 0
+    focused: bool = true
+    lit: bool = true
+    deadline: u64 = 0
+}
+
+priv fn filter_field(mode: Mode) -> bool {
+    mode == .Templates || mode == .Windows || mode == .MoveTo || mode == .Menu || mode == .Jobs
+}
+
+priv fn has_field(mode: Mode) -> bool {
+    text_dialog(mode) || filter_field(mode)
+}
+
+pub fn App.restart_caret(mut a: App) {
+    a.editor.lit = true
+    a.editor.deadline = 0
+    a.dirty = true
+}
+
+// Only an actual change in visibility should invalidate an idle window.
+pub fn App.tick_caret(mut a: App, focused: bool, now: u64, ms: u32) {
+    if !has_field(a.mode) { return }
+    if a.editor.focused != focused {
+        a.editor.focused = focused
+        a.editor.lit = focused
+        a.editor.deadline = 0
+        a.dirty = true
+    }
+    if !focused { return }
+    if ms == 0xffffffff {
+        if !a.editor.lit { a.editor.lit = true; a.dirty = true }
+        a.editor.deadline = 0
+        return
+    }
+    if a.editor.deadline != 0 && now < a.editor.deadline { return }
+    if a.editor.deadline != 0 {
+        a.editor.lit = !a.editor.lit
+        a.dirty = true
+    }
+    let delay: u64 = if ms == 0 { 530 } else { ms.to_u64() }
+    a.editor.deadline = now+delay*1000000
+}
+
+priv fn field_box(a: App) -> Rect {
+    if !has_field(a.mode) { return Rect {} }
+    let r = modal_box(a)
+    if a.mode == .Find {
+        let buttons = dialog_buttons(.Find,r)
+        let count = find_count_width(r)
+        let left = r.x+find_grip(r).w
+        return Rect { x:left,y:r.y+3,w:std.num.max(0,buttons[0].1.x-count-4-left),h:r.h-6 }
+    }
+    if filter_field(a.mode) {
+        let label_width: i32 = if r.w < 330 { 12 } else if r.w < 410 { 137 } else { 185 }
+        return Rect { x:r.x+label_width,y:r.y+9,w:std.num.max(0,r.w-label_width-70),h:32 }
+    }
+    Rect { x:r.x+18,y:r.y+49,w:r.w-36,h:44 }
+}
+
+priv fn field_padding(r: Rect) -> i32 {
+    if r.w < 40 { 3 } else if r.h < 36 { 7 } else { 11 }
+}
+
+priv fn field_offset(a: App, r: Rect) -> i32 {
+    let cw = a.fonts.cw
+    let px = std.text.str_width(a.draft[0..a.editor.caret]).to_i32()*cw
+    let edge = std.num.max(0,r.w-2*field_padding(r)-2)
+    let last = std.num.max(0,std.text.str_width(a.draft).to_i32()*cw-edge)
+    std.num.clamp(a.editor.scroll,std.num.max(0,px-edge),std.num.min(px,last))
+}
+
+pub fn App.position_field(mut a: App, at: u64, extend: bool) {
+    if !extend { a.editor.anchor = at }
+    a.editor.caret = at
+    a.editor.scroll = field_offset(a,field_box(a))
+    a.restart_caret()
+}
+
+pub fn App.select_field(mut a: App) {
+    a.editor.anchor = 0
+    a.position_field(a.draft.len(),true)
+}
+
+// Double-click targets the glyph under the pointer. A normal click snaps to
+// the nearer insertion point, which may be on the other side of that glyph.
+priv fn field_hit(a: App, x: i32, glyph: bool) -> u64 {
+    let r = field_box(a)
+    if x <= r.x { return 0 }
+    if x >= r.x+r.w { return a.draft.len() }
+    let px = x-r.x-field_padding(r)+field_offset(a,r)
+    let edge: i32 = 0
+    let at: u64 = 0
+    while at < a.draft.len() {
+        let next = std.text.next_grapheme(a.draft,at)
+        let width = std.text.grapheme_width(a.draft[at..next]).to_i32()*a.fonts.cw
+        if px < edge+(if glyph { width } else { (width+1)/2 }) { break }
+        edge += width
+        at = next
+    }
+    at
+}
+
+@derive(Copy, Eq)
+priv enum FieldPart { Word, Space, Symbol }
+
+// Classify the base character, but never step through a grapheme cluster.
+priv fn field_part(text: str, at: u64) -> FieldPart {
+    let c = std.text.decode_char(text,at).c
+    if std.text.is_whitespace(c) { .Space }
+    else if c == 95 || std.text.is_alphanumeric(c) { .Word }
+    else { .Symbol }
+}
+
+priv fn run_start(text: str, at: u64) -> u64 {
+    let part = field_part(text,at)
+    let pos = at
+    while pos > 0 {
+        let prev = std.text.prev_grapheme(text,pos)
+        if field_part(text,prev) != part { break }
+        pos = prev
+    }
+    pos
+}
+
+priv fn run_end(text: str, at: u64) -> u64 {
+    let part = field_part(text,at)
+    let pos = std.text.next_grapheme(text,at)
+    while pos < text.len() && field_part(text,pos) == part {
+        pos = std.text.next_grapheme(text,pos)
+    }
+    pos
+}
+
+// Ctrl+Arrow stops at the start of a word or symbol run, skipping intervening spaces.
+priv fn field_word_step(text: str, at: u64, left: bool) -> u64 {
+    if left {
+        if at == 0 { return 0 }
+        let pos = run_start(text,std.text.prev_grapheme(text,at))
+        if pos > 0 && field_part(text,pos) == .Space {
+            return run_start(text,std.text.prev_grapheme(text,pos))
+        }
+        return pos
+    }
+    if at == text.len() { return at }
+    let pos = run_end(text,at)
+    if pos < text.len() && field_part(text,pos) == .Space { return run_end(text,pos) }
+    pos
+}
+
+pub fn App.select_field_word(mut a: App, x: i32) {
+    let at = field_hit(a,x,true)
+    if at == a.draft.len() { a.position_field(at,false); return }
+    a.editor.anchor = run_start(a.draft,at)
+    let end = run_end(a.draft,at)
+    a.position_field(end,true)
+}
+
+priv fn field_limits(mode: Mode) -> u64 {
+    match mode {
+        .Send | .PreviewFile | .JobCommand => 4096
+        .Restore => 48
+        .Find | .Title => 256
+        _ => 96
+    }
+}
+
+pub fn App.edit_draft(mut a: App, text: str) {
+    let lo = std.num.min(a.editor.anchor,a.editor.caret)
+    let hi = std.num.max(a.editor.anchor,a.editor.caret)
+    let limit = field_limits(a.mode)
+    if !safe_line(text) || a.draft.len()-(hi-lo)+text.len() > limit {
+        a.status = "Enter one line up to $limit bytes"
+        return
+    }
+    let next = a.draft[0..lo].clone()
+    next.push(text)
+    next.push(a.draft[hi..a.draft.len()])
+    if a.mode == .PreviewFile { a.files.matches.clear(); a.status = "" }
+    a.draft = next
+    let at = lo+text.len()
+    // A paste may join the characters on either side into a single grapheme.
+    if at > 0 && at < a.draft.len() {
+        at = std.text.next_grapheme(a.draft,std.text.prev_grapheme(a.draft,at))
+    }
+    if filter_field(a.mode) { a.choice = 0; a.picker_start = 0 }
+    a.position_field(at,false)
+    if a.mode == .Find { a.find_text(0) }
+}
+
+pub fn App.field_key(mut a: App, vk: u64, mods: vt.KeyMods) -> bool needs { Clipboard, pty.PtySys, std.os.Libc } {
+    let lo = std.num.min(a.editor.anchor,a.editor.caret)
+    let hi = std.num.max(a.editor.anchor,a.editor.caret)
+    let at = a.editor.caret
+    let n = a.draft.len()
+    if mods.ctrl && vk == 65 { a.select_field(); return true }
+    if mods.ctrl && (vk == 67 || vk == 88) && lo < hi {
+        let selected = a.draft[lo..hi].clone()
+        if Clipboard.write(a.hwnd,selected) {
+            if vk == 88 { a.edit_draft("") }
+        } else { a.status = "Could not copy to clipboard" }
+        return true
+    }
+    if (mods.ctrl && vk == 86) || (mods.shift && vk == 45) { a.paste_clip(); return true }
+    if vk == 8 || vk == 46 {
+        if lo == hi {
+            if vk == 8 && at > 0 { a.editor.anchor = std.text.prev_grapheme(a.draft,at) }
+            else if vk == 46 && at < n { a.editor.anchor = std.text.next_grapheme(a.draft,at) }
+            else { a.restart_caret(); return true }
+        }
+        a.edit_draft("")
+        return true
+    }
+    if filter_field(a.mode) && n == 0 && (vk == 35 || vk == 36) { return false }
+    if vk == 35 || vk == 36 || vk == 37 || vk == 39 {
+        let pos = at
+        if vk == 36 { pos = 0 }
+        else if vk == 35 { pos = n }
+        else if mods.ctrl { pos = field_word_step(a.draft,at,vk == 37) }
+        else if !mods.shift && lo < hi { pos = if vk == 37 { lo } else { hi } }
+        else if vk == 37 && at > 0 { pos = std.text.prev_grapheme(a.draft,at) }
+        else if vk == 39 && at < n { pos = std.text.next_grapheme(a.draft,at) }
+        a.position_field(pos,mods.shift)
+        return true
+    }
+    false
+}
+
+priv fn paint_field(mut dc: Canvas, a: App, placeholder: str) needs { Win, std.Unsafe, Direct } {
+    let r = field_box(a)
+    if r.w < 8 || r.h < 8 { return }
+    card(dc,r,if a.editor.focused { 0x42786b } else { EDGE },7)
+    card(dc,r.inset(1),BG,6)
+    let y = r.y+r.h/2-10
+    let x = r.x+field_padding(r)-field_offset(a,r)
+    let caret = x+a.fonts.cw*std.text.str_width(a.draft[0..a.editor.caret]).to_i32()
+    clip_to(dc,r.inset(2))
+    if a.editor.anchor != a.editor.caret {
+        let mark = x+a.fonts.cw*std.text.str_width(a.draft[0..a.editor.anchor]).to_i32()
+        let left = std.num.min(mark,caret)
+        fill(dc,Rect { x:left,y,w:std.num.max(mark,caret)-left,h:21 },if a.editor.focused { 0x26594e } else { EDGE })
+    }
+    let font = dc.fonts.regular
+    if a.draft.is_empty() { label(mut dc,font,x+4,y,DIM,placeholder) }
+    else { label(mut dc,font,x,y,TEXT,a.draft) }
+    if a.editor.focused && a.editor.lit { fill(dc,Rect { x:caret,y,w:2,h:20 },MINT) }
+    pop_clip(dc)
+}

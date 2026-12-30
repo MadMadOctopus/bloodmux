@@ -1,0 +1,213 @@
+namespace bloodmux
+
+// Replayable host metadata only. Terminal output, job commands, paths and
+// titles never cross the pipe as part of an event.
+priv const EVENT_LIMIT: u64 = 512
+
+@derive(std.Json)
+pub struct HostEvent {
+    seq: u64
+    name: str
+    window_id: str
+    pane_id: str
+    status: i32
+    time_ms: u64
+}
+
+priv struct PaneMark {
+    id: u64
+    title: str
+    done: bool
+    job: bool
+    agent_state: str
+}
+
+priv struct WindowMark {
+    id: u64
+    name: str
+    focus: u64
+    panes: Vec<PaneMark>
+    zoom: bool
+    tree: Vec<Node>
+    tabs: Vec<TabGroup>
+    floats: Vec<FloatPane>
+}
+
+pub struct EventLog {
+    seq: u64 = 0
+    records: Vec<HostEvent> = []
+    priv previous: Vec<WindowMark> = []
+    priv active: u64 = 0
+    priv hidden: bool = false
+}
+
+priv fn same_tiles(before: WindowMark, l: Layout) -> bool {
+    if before.zoom != l.zoom || before.tree.len() != l.tree.len()
+        || before.floats.len() != l.floats.len() || before.tabs.len() != l.tabs.len() { return false }
+    for i in 0..l.tree.len() {
+        let x = before.tree[i]
+        let y = l.tree[i]
+        if x.live != y.live || x.pane != y.pane || x.a != y.a || x.b != y.b || x.ratio != y.ratio || x.across != y.across { return false }
+    }
+    for i in 0..l.floats.len() {
+        if before.floats[i].pane != l.floats[i].pane || before.floats[i].rect != l.floats[i].rect { return false }
+    }
+    for i in 0..l.tabs.len() {
+        if before.tabs[i].selected != l.tabs[i].selected || before.tabs[i].members != l.tabs[i].members { return false }
+    }
+    true
+}
+
+// No allocations on the common path. Screen updates, mouse motion and
+// terminal output alone never change the sequence number.
+priv fn same_session(a: App) -> bool {
+    if a.log.active != a.windows[a.active].id || a.log.hidden != a.hidden || a.log.previous.len() != a.windows.len() { return false }
+    for j in 0..a.windows.len() {
+        let old = a.log.previous[j]
+        let w = a.windows[j]
+        if old.id != w.id || old.focus != w.layout.focus || old.name != w.name
+            || old.panes.len() != w.panes.len() || !same_tiles(old,w.layout) { return false }
+        for i in 0..w.panes.len() {
+            let p = w.panes[i]
+            let b = old.panes[i]
+            if p.id != b.id || p.done != b.done || p.job != b.job || p.title != b.title || p.agent_state != b.agent_state { return false }
+        }
+    }
+    true
+}
+
+priv fn note_event(mut log: EventLog, name: str, window: u64, pane: u64, status: i32) {
+    if log.records.len() == EVENT_LIMIT { let _ = log.records.remove(0) ?? return }
+    log.seq += 1
+    let index = pane.saturating_sub(1)
+    log.records.push(HostEvent {
+        seq:log.seq,name:name.clone(),window_id:"@$window",pane_id:if pane == 0 { "" } else { "%$index" }
+        status,time_ms:std.perf.now_ns()/1000000
+    })
+}
+
+priv fn old_pane(before: Vec<WindowMark>, id: u64) -> Option<(u64,u64)> {
+    for j in 0..before.len() {
+        for i in 0..before[j].panes.len() {
+            if before[j].panes[i].id == id { return .Some((j,i)) }
+        }
+    }
+    .None
+}
+
+priv fn watch_window(mut log: EventLog, before: Vec<WindowMark>, w: Workspace, selected: bool) {
+    let created = true
+    let focused = selected
+    for old in before {
+        if old.id != w.id { continue }
+        created = false
+        if old.name != w.name { note_event(mut log,"window-renamed",w.id,0,-1) }
+        if !same_tiles(old,w.layout) { note_event(mut log,"layout-changed",w.id,0,-1) }
+        if old.focus != w.layout.focus { focused = true }
+        break
+    }
+    if created { note_event(mut log,"window-created",w.id,0,-1) }
+    let panes: Vec<PaneMark> = []
+    for p in w.panes {
+        let was_done = false
+        let was_job = false
+        if old_pane(before,p.id) is .Some((j,i)) {
+            let old = before[j].panes[i]
+            was_done = old.done
+            was_job = old.job
+            if before[j].id != w.id { note_event(mut log,"pane-moved",w.id,p.id,-1) }
+            if old.agent_state != p.agent_state {
+                let state = if p.agent_state.is_empty() { "off" } else { p.agent_state.clone() }
+                note_event(mut log,"agent-$state",w.id,p.id,-1)
+            }
+            if old.title != p.title { note_event(mut log,"pane-renamed",w.id,p.id,-1) }
+        } else {
+            note_event(mut log,"pane-created",w.id,p.id,-1)
+        }
+        if p.job && !was_job { note_event(mut log,"job-started",w.id,p.id,-1) }
+        if p.done && !was_done {
+            note_event(mut log,if p.job { "job-exited" } else { "pane-exited" },w.id,p.id,p.exit_code)
+        }
+        panes.push(PaneMark { id:p.id,title:p.title.clone(),done:p.done,job:p.job,agent_state:p.agent_state.clone() })
+    }
+    if selected { note_event(mut log,"window-selected",w.id,0,-1) }
+    if focused { note_event(mut log,"pane-selected",w.id,w.layout.focus,-1) }
+    log.previous.push(WindowMark {
+        id:w.id,name:w.name.clone(),focus:w.layout.focus,panes,zoom:w.layout.zoom
+        tree:w.layout.tree.clone(),tabs:w.layout.tabs.clone(),floats:w.layout.floats.clone()
+    })
+}
+
+pub fn App.observe(mut a: App) {
+    if a.active >= a.windows.len() || same_session(a) { return }
+    let before = std.mem.replace(mut a.log.previous,[])
+    let active = a.windows[a.active].id
+    for old in before {
+        for pane in old.panes {
+            if a.locate(pane.id).is_none() { note_event(mut a.log,"pane-closed",old.id,pane.id,-1) }
+        }
+        let exists = for w in a.windows { if w.id == old.id { break true } } else { false }
+        if !exists { note_event(mut a.log,"window-closed",old.id,0,-1) }
+    }
+    for w in a.windows {
+        let selected = w.id == active && (before.is_empty() || a.log.active != active)
+        watch_window(mut a.log,before,w,selected)
+    }
+    if before.is_empty() || a.log.hidden != a.hidden {
+        note_event(mut a.log,if a.hidden { "client-detached" } else { "client-attached" },active,0,-1)
+    }
+    a.log.active = active
+    a.log.hidden = a.hidden
+}
+
+priv fn event_args(c: Command) -> bool {
+    c.flags.is_empty() && c.source.is_empty() && c.format.is_empty() && c.words.len() <= 1
+}
+
+pub fn App.events_reply(a: App, c: Command) -> str {
+    if !event_args(c) { return "!use events [-t session] [after-sequence]" }
+    let after: u64 = 0
+    if !c.words.is_empty() {
+        after = number_key(c.words[0]) ?? return "!expected a sequence number"
+        if after > a.log.seq { return "!sequence is ahead of this session" }
+        if after < a.log.seq-a.log.records.len() { return "!event history expired. Run events without a cursor" }
+    }
+    let result = "+"
+    for e in a.log.records {
+        if e.seq <= after { continue }
+        result.push(std.json.encode(e))
+        result.push("\n")
+    }
+    result
+}
+
+// Poll from the client so an idle subscriber never holds the single server
+// pipe or blocks other CLI clients. Seed the cursor without replaying history.
+priv fn subscribe(c: Command) -> u8 needs { Pipe, std.sys.Stdio } {
+    if !event_args(c) { return report("use subscribe [-t session] [count]") }
+    let remaining: u64 = 0
+    if !c.words.is_empty() {
+        remaining = number_key(c.words[0]) ?? return report("expected a positive event count")
+        if remaining == 0 { return report("expected a positive event count") }
+    }
+    let initial = true
+    let cursor: u64 = 0
+    loop {
+        let args: Vec<str> = if initial { ["events"] } else { ["events","$cursor"] }
+        let response = request(c.session,args)
+        if !response.starts_with("+") { return report(response) }
+        for line in response[1..response.len()].lines() {
+            if line.is_empty() { continue }
+            let e = std.json.decode<HostEvent>(line) ?? return report("invalid event stream")
+            cursor = e.seq
+            if initial { continue }
+            std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => return 1 }
+            if remaining > 0 {
+                remaining -= 1
+                if remaining == 0 { return 0 }
+            }
+        }
+        initial = false
+        sleep_ms(150)
+    }
+}

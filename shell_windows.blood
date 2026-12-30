@@ -1,0 +1,213 @@
+namespace bloodmux
+
+@derive(Copy, Eq)
+pub enum Profile { PowerShell, Wsl, Pwsh, Cmd, Empty }
+
+pub fn Profile.name(p: Profile) -> str {
+    match p {
+        .PowerShell => "PowerShell"
+        .Wsl => "WSL"
+        .Pwsh => "PowerShell 7"
+        .Cmd => "Command Prompt"
+        .Empty => "Stream"
+    }
+}
+
+pub fn Profile.command(p: Profile) -> (str, Vec<str>) {
+    match p {
+        .PowerShell => ("powershell.exe", ["-NoLogo"])
+        .Wsl => ("wsl.exe", ["--cd", "~"])
+        .Pwsh => ("pwsh.exe", ["-NoLogo"])
+        .Cmd => ("cmd.exe", ["/Q"])
+        .Empty => ("", [])
+    }
+}
+
+// Keep restored paths separate from command text. Windows receives a
+// working directory in CreateProcessW. WSL receives one literal --cd value.
+priv fn directory_ok(profile: Profile, path: str) -> bool {
+    if path.is_empty() { return true }
+    if path.len() > 4096 || !safe_line(path) || profile == .Empty { return false }
+    if profile == .Wsl && (path.starts_with("/") || path == "~") { return true }
+    drive_path(path) && !path.contains("\"")
+}
+
+priv fn pane_dir(profile: Profile, cwd: str) -> str fails { std.sys.IoError } {
+    if profile == .Empty { return "" }
+    if profile == .Wsl && cwd.is_empty() { return "~" }
+    if directory_ok(profile,cwd) { return cwd.clone() }
+    if profile == .Wsl || cwd.len() > 4096 || !safe_line(cwd) || cwd.contains("\"") || cwd.contains(":")
+        || cwd.starts_with("/") || cwd.starts_with("\\") {
+        fail std.sys.io(std.sys.IoKind.Invalid,cwd)
+    }
+    cwd.clone()
+}
+
+// OSC 7 carries a file URL. OSC 1337 may also send a plain path.
+// Never convert an authority into a UNC path or interpolate it into a shell.
+priv fn reported_dir(profile: Profile, report: str) -> str {
+    if report.len() > 16384 { return "" }
+    let path = if report.starts_with("file://") {
+        let decoded = ""
+        let slash = report.find_from("/",7) ?? return ""
+        std.enc.push_percent_decode(mut decoded,report[slash..report.len()]) catch { std.Malformed { .. } => return "" }
+        if profile != .Wsl && decoded.starts_with("/") && drive_path(decoded[1..decoded.len()]) {
+            decoded[1..decoded.len()].clone()
+        } else { move decoded }
+    } else { report.clone() }
+    if !directory_ok(profile,path) { return "" }
+    if profile == .Wsl { return path }
+    path.replace("/","\\")
+}
+
+priv fn pane_path(s: Session, base: str) -> str {
+    let path = s.cwd()
+    if s.profile == .Wsl || s.profile == .Empty || drive_path(path) || base.is_empty() { return path }
+    if path.is_empty() { return base.clone() }
+    std.path.normalize_in(.Windows,std.path.join_in(.Windows,base,path))
+}
+
+// Translate neither paths nor shell commands across the Windows / WSL boundary.
+priv fn inherited_dir(source: Profile, dest: Profile, path: str) -> str {
+    if source == .Empty || dest == .Empty || (source == .Wsl) != (dest == .Wsl) { return "" }
+    if !directory_ok(dest,path) { return "" }
+    path.clone()
+}
+
+priv fn launch_error(profile: Profile, kind: std.sys.IoKind, cwd: str) -> str {
+    if profile == .Pwsh && kind == .NotFound && cwd.is_empty() {
+        return "PowerShell 7 not found. Install pwsh.exe or unpack it under PowerShell\\7 beside Bloodmux."
+    }
+    let location = if cwd.is_empty() { "" } else { " in $cwd" }
+    "Could not start ${profile.name()}$location ($kind)"
+}
+
+priv fn launch_pane(id: u64, profile: Profile, cwd: str, command: str) -> Session needs { pty.PtySys } fails { std.sys.IoError } {
+    let start_dir = pane_dir(profile,cwd)?
+    let (exe, args) = profile.command()
+    let job = !command.is_empty()
+    if profile == .Wsl { args[1] = start_dir.clone() }
+    let children = if profile == .Empty {
+        Vec.new_linear<pty.Pty>()
+    } else {
+        let child = pty.Pty.spawn(exe, args, pty.SpawnOptions {
+            size: pty.WinSize.new(30, 100)
+            cwd: if profile == .Wsl { "" } else { start_dir.clone() }
+            // /s removes exactly one pair of outer quotes. Keep the inner
+            // cmd syntax verbatim, without MSVCRT backslash escaping.
+            raw_win_args: if job { .Some("/d /s /c \"$command\"") } else { .None }
+            env: .Overlay { set: [("BLOODMUX_PANE", "%${id-1}"), ("TERM", "xterm-256color")] }
+        })?
+        let v = Vec.new_linear<pty.Pty>()
+        v.push(move child)
+        move v
+    }
+    Session {
+        id, profile, children, start_dir, job, term: vt.Terminal.new(30,100)
+        frame: vt.Snapshot.empty(), input: std.bytes.Bytes.new()
+    }
+}
+
+priv fn shell_profile(word: str) -> Option<Profile> {
+    match std.text.ascii_lower_str(word) {
+        "powershell" | "powershell.exe" | "" => .Some(.PowerShell)
+        "pwsh" | "pwsh.exe" => .Some(.Pwsh)
+        "wsl" | "wsl.exe" => .Some(.Wsl)
+        "cmd" | "cmd.exe" => .Some(.Cmd)
+        "empty" => .Some(.Empty)
+        _ => .None
+    }
+}
+
+priv fn profile_key(p: Profile) -> str {
+    match p {
+        .PowerShell => "powershell"
+        .Pwsh => "pwsh"
+        .Cmd => "cmd"
+        .Wsl => "wsl"
+        .Empty => "empty"
+    }
+}
+
+priv fn default_shell() -> Profile { .PowerShell }
+priv fn alternate_shell() -> Profile { .Wsl }
+priv fn job_profile() -> Profile { .Cmd }
+priv fn shell_choices(split: Split) -> Vec<(str,str,Action)> {
+    return [
+        ("Windows PowerShell","powershell.exe",.Launch { profile: .PowerShell, split }),
+        ("WSL · Default distro","wsl.exe",.Launch { profile: .Wsl, split }),
+        ("PowerShell 7","pwsh.exe",.Launch { profile: .Pwsh, split }),
+        ("Command Prompt","cmd.exe",.Launch { profile: .Cmd, split })
+    ]
+}
+
+priv fn pipe_command(shell: str) -> std.sys.Command needs { std.sys.Env } {
+    std.sys.Command.win_shell(std.sys.Env.var("ComSpec") ?? "cmd.exe",shell)
+}
+
+priv fn mounted_drive(path: str) -> str {
+    if !path.starts_with("/mnt/") || path.len() < 6 || (path.len() > 6 && path.byte(6) != 47) { return "" }
+    let letter = path.byte(5)
+    if !(letter >= 65 && letter <= 90 || letter >= 97 && letter <= 122) { return "" }
+    let tail = if path.len() == 6 { "/" } else { path[6..path.len()].clone() }
+    let drive = std.text.ascii_upper_str(path[5..6].clone())
+    let rest = tail.replace("/","\\")
+    "$drive:$rest"
+}
+
+// Standard PowerShell and cmd prompts do not always emit OSC 7. Only
+// consider a drive path on the current prompt, never an older output row.
+priv fn prompt_folder(p: Session) -> str {
+    if p.profile == .Empty || p.job || p.term.viewport_offset() != 0 || p.term.modes.screen is .Alternate { return "" }
+    let row = p.term.cursor().row
+    if row >= p.term.rows() { return "" }
+    let text = p.term.row_text(row)
+    while row > 0 && p.term.row_wrapped(row-1) && text.len() < 4096 {
+        row -= 1
+        let prefix = p.term.row_text(row)
+        text = "$prefix$text"
+    }
+    if p.profile == .Wsl {
+        let pos = text.find_from(":/mnt/",0) ?? return ""
+        let end = text.find_from("\x24",pos+1) ?? return ""
+        return mounted_drive(text[pos+1..end])
+    }
+    let start: u64 = if p.profile == .Cmd { 0 } else if text.starts_with("PS ") { 3 } else { return "" }
+    let end = text.find_from(">",start) ?? return ""
+    let path = text[start..end].clone()
+    if !drive_path(path) || !directory_ok(p.profile,path) { return "" }
+    path
+}
+
+pub fn App.file_folder(a: App, i: u64) -> str {
+    let pane = a.windows[a.active].panes[i]
+    if pane.profile == .Empty {
+        for preview in a.previews {
+            if preview.pane == pane.id { return std.path.parent_in(.Windows,preview.path) ?? "" }
+        }
+        return a.launch_dir.clone()
+    }
+    if reported_dir(pane.profile,pane.term.cwd()).is_empty() {
+        let prompt = prompt_folder(pane)
+        if !prompt.is_empty() { return prompt }
+    }
+    let base = pane_path(pane,a.launch_dir)
+    if pane.profile == .Wsl && !drive_path(base) { return mounted_drive(base) }
+    base
+}
+
+priv fn local_file_path(base: str, name: str) -> str {
+    let path = if name.starts_with("/mnt/") { mounted_drive(name) } else { name.replace("/","\\") }
+    if path.is_empty() && !name.is_empty() { return "" }
+    if !drive_path(path) {
+        if path.starts_with("\\") || path.contains(":") || !drive_path(base) { return "" }
+        path = if path.is_empty() { base.clone() } else { std.path.join_in(.Windows,base,path) }
+    }
+    if path[2..path.len()].contains(":") || path.contains("\"") || path.contains("*") || path.contains("?")
+        || path.contains("|") || path.contains("<") || path.contains(">") || !safe_line(path) { return "" }
+    std.path.normalize_in(.Windows,path)
+}
+
+priv fn client_file(path: str) -> str {
+    if path.starts_with("/mnt/") { mounted_drive(path) } else { path.clone() }
+}

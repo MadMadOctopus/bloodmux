@@ -1,0 +1,177 @@
+namespace bloodmux
+
+// Keep append-only job output separate from the reflowing screen. Cursors
+// are byte offsets into the original stream and survive eviction of the head.
+priv const LOG_LIMIT: u64 = 131072
+priv const ARCHIVE_LIMIT: u64 = 32
+
+priv struct LogReader {
+    name: str
+    offset: u64
+}
+
+@derive(Copy, Eq)
+priv enum EscapePart { Text, Escape, Control, Payload, Terminator }
+
+pub struct JobLog {
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv base: u64 = 0
+    priv readers: Vec<LogReader> = []
+    priv part: EscapePart = .Text
+}
+
+pub struct PastJob {
+    id: u64
+    title: str
+    code: i32
+    log: JobLog
+}
+
+// Discard cursor motion, colors and OSC/DCS payloads, including sequences
+// split across PTY reads. Keep text, tabs and CR/LF without executing output.
+pub fn JobLog.append(mut log: JobLog, bytes: [u8]) {
+    for b in bytes {
+        match log.part {
+            .Text => {
+                if b == 27 { log.part = .Escape }
+                else if b == 9 || b == 10 || b == 13 || (b >= 32 && b != 127) { log.data.push_byte(b) }
+            }
+            .Escape => {
+                if b == 91 { log.part = .Control }
+                else if b == 93 || b == 80 || b == 95 || b == 94 || b == 88 { log.part = .Payload }
+                else if b >= 48 { log.part = .Text }
+            }
+            .Control => {
+                if b >= 64 && b <= 126 { log.part = .Text }
+                else if b == 27 { log.part = .Escape }
+            }
+            .Payload => {
+                if b == 7 { log.part = .Text }
+                else if b == 27 { log.part = .Terminator }
+            }
+            .Terminator => { log.part = if b == 92 { .Text } else { .Payload } }
+        }
+    }
+    let n = log.data.len()
+    if n > LOG_LIMIT {
+        let cut = n-LOG_LIMIT*3/4
+        while cut < n && (log.data.view_of()[cut] & 192) == 128 { cut += 1 }
+        let tail = std.bytes.Bytes.new()
+        tail.push_bytes(log.data.view_of()[cut..n])
+        log.data = tail
+        log.base += cut
+    }
+}
+
+pub fn JobLog.read(mut log: JobLog, reader: str) -> str {
+    let start = log.base
+    let index = log.readers.len()
+    if !reader.is_empty() {
+        if !valid_name(reader) { return "!reader must be a short name" }
+        for i in 0..index {
+            if log.readers[i].name == reader {
+                start = log.readers[i].offset
+                index = i
+                break
+            }
+        }
+        if index == log.readers.len() && index >= 32 { return "!job has 32 readers" }
+    }
+    let from = start.saturating_sub(log.base)
+    let end = log.data.len()
+    // A trailing UTF-8 scalar may be split across reads. Do not consume a prefix.
+    while end > from {
+        if (try log.data.to_str_range(from,end)) is .Ok(text) {
+            if !reader.is_empty() {
+                let offset = log.base+end
+                if index == log.readers.len() { log.readers.push(LogReader { name:reader.clone(),offset }) }
+                else { log.readers[index].offset = offset }
+            }
+            if start < log.base || (from == 0 && log.base != 0) { return "+[earlier job output discarded]\n$text" }
+            return "+$text"
+        }
+        if log.data.len()-end >= 3 { return "!invalid UTF-8 in job output" }
+        end -= 1
+    }
+    "+"
+}
+
+pub fn App.archive_job(mut a: App, mut p: Session) {
+    if !p.job { return }
+    if a.archive.len() >= ARCHIVE_LIMIT { let _ = a.archive.remove(0) ?? return }
+    let code: i32 = if p.done { p.exit_code } else { -2 }
+    let log = std.mem.replace(mut p.journal,JobLog {})
+    a.archive.push(PastJob { id:p.id,title:p.caption(),code,log })
+}
+
+@derive(std.Json)
+priv struct JobResult {
+    pane_id: str
+    title: str
+    state: str
+    exit_code: i32
+}
+
+pub fn App.job_history(a: App, json: bool) -> str {
+    let rows: Vec<JobResult> = []
+    let out = "+"
+    for job in a.archive {
+        let state = if job.code == -2 { "stopped" } else if job.code == 0 { "finished" } else { "failed" }
+        let id = "%${job.id-1}"
+        if json { rows.push(JobResult { pane_id:id,title:job.title.clone(),state,exit_code:job.code }) }
+        else { out.push("$id  $state  ${job.code}  ${job.title}\n") }
+    }
+    if json { "+${std.json.encode(rows)}\n" } else { out }
+}
+
+priv fn wait_reply(id: u64, code: i32, done: bool) -> str {
+    let state = if !done { "running" } else if code == -2 { "stopped" } else if code < 0 { "unknown" } else { "$code" }
+    "+%${id-1} $state"
+}
+
+pub fn App.job_reply(mut a: App, c: Command) -> str {
+    if !c.words.is_empty() { return "!expected a job target with -t" }
+    if a.target_pane(c) is .Some((j,i)) {
+        let p = a.windows[j].panes[i]
+        if !p.job { return "!target is not a job" }
+        if c.verb == "wait-job" { return wait_reply(p.id,p.exit_code,p.done) }
+        return a.windows[j].panes[i].journal.read(c.reader)
+    }
+    if c.window.is_empty() && c.pane.starts_with("%") {
+        for item in mut a.archive {
+            if "%${item.id-1}" != c.pane { continue }
+            if c.verb == "wait-job" { return wait_reply(item.id,item.code,true) }
+            return item.log.read(c.reader)
+        }
+    }
+    "!unknown job. Use a stable %ID for closed jobs"
+}
+
+// A waiting client releases the host pipe between polls. Resolve a workspace
+// target just once so a later pane in the same slot cannot replace this job.
+priv fn wait_job(c: Command) -> u8 needs { std.sys.Stdio, Pipe } {
+    if !c.words.is_empty() || c.target.is_empty() { return report("use wait-job -t target [-T seconds]") }
+    let seconds = if c.timeout.is_empty() { 0 } else { number_key(c.timeout) ?? return report("invalid timeout") }
+    if seconds > 31536000 { return report("timeout exceeds one year") }
+    let start = std.perf.now_ns()
+    let target = c.target.clone()
+    loop {
+        let reply = request(c.session,["wait-job","-t",target.clone()])
+        if !reply.starts_with("+%") { return report(reply) }
+        let result = reply[1..reply.len()].clone().split(" ")
+        if result.len() != 2 { return report("invalid job response") }
+        target = result[0].clone()
+        let state = result[1]
+        if state != "running" {
+            if state == "stopped" { std.sys.Stdio.eprintln("job stopped"); return 129 }
+            let code = number_key(state) ?? return report("job exit status unavailable")
+            let _ = report("+$code\n")
+            return if code <= 255 { code.to_u8() } else { 1 }
+        }
+        if !c.timeout.is_empty() && std.perf.now_ns()-start >= seconds*1000000000 {
+            std.sys.Stdio.eprintln("wait-job timed out")
+            return 124
+        }
+        sleep_ms(75)
+    }
+}

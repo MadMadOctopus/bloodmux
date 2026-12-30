@@ -1,0 +1,76 @@
+namespace bloodmux
+
+// Test the real non-client area of a disposable HWND with no shell attached.
+priv extern service FrameProbe {
+    fn rect(hwnd: u64, mut r: BoxPx) -> i32 = "GetWindowRect"
+    fn screen(hwnd: u64, mut p: Extent) -> i32 = "ClientToScreen"
+    fn position(hwnd: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn zoomed(hwnd: u64) -> i32 = "IsZoomed"
+}
+
+priv fn screen_point(x: i32, y: i32) -> u64 {
+    (x & 65535).to_u64() | ((y & 65535).to_u64() << 16)
+}
+
+priv fn hit_test(hwnd: u64, x: i32, y: i32) -> u64 needs { Win } {
+    Win.send(hwnd,0x0084,0,screen_point(x,y)) // WM_NCHITTEST
+}
+
+test "native window handles the caption, sizing borders, maximize, restore and close" {
+    provide { Win, FrameProbe } {
+        let hwnd = create_window("frame-test",true)
+        assert hwnd != 0
+        let small = window_icon(hwnd,true)
+        let large = window_icon(hwnd,false)
+        defer {
+            if small != 0 { let _ = Win.destroy_icon(small) }
+            if large != 0 { let _ = Win.destroy_icon(large) }
+        }
+        // Test binaries may be built without package resources.
+        if Win.image(Win.module(.None),1,1,0,0,0x8040) != 0 {
+            assert small != 0 && large != 0 && small != large
+            assert Win.send(hwnd,0x7f,0,0) == small // WM_GETICON
+            assert Win.send(hwnd,0x7f,1,0) == large
+        }
+        defer { if Win.alive(hwnd) != 0 { let _ = Win.destroy(hwnd) } }
+        let r = BoxPx {}
+        assert FrameProbe.rect(hwnd,mut r) != 0
+        let origin = Extent {}
+        assert FrameProbe.screen(hwnd,mut origin) != 0
+        let mid_x = (r.left+r.right)/2
+        let mid_y = (r.top+r.bottom)/2
+        let caption_y = (r.top+origin.h)/2
+        assert hit_test(hwnd,mid_x,mid_y) == 1 // HTCLIENT
+        assert hit_test(hwnd,mid_x,caption_y) == 2 // HTCAPTION
+        assert hit_test(hwnd,r.left+1,mid_y) == 10 // HTLEFT
+        assert hit_test(hwnd,r.right-2,mid_y) == 11 // HTRIGHT
+        assert hit_test(hwnd,r.right-2,r.bottom-2) == 17 // HTBOTTOMRIGHT
+        let maximize = false
+        let close = false
+        // The system controls caption button widths and DPI.
+        let x = mid_x
+        while x < r.right {
+            let hit = hit_test(hwnd,x,caption_y)
+            if hit == 9 { maximize = true } // HTMAXBUTTON
+            if hit == 20 { close = true } // HTCLOSE
+            x += 2
+        }
+        assert maximize && close
+        // Pass a title-bar double-click through the app's DispatchMessageW path.
+        let double_click = Message { hwnd, code:0x00A3, wp:2, lp:screen_point(mid_x,caption_y) }
+        let _ = Win.dispatch(double_click)
+        assert FrameProbe.zoomed(hwnd) != 0
+        let _ = Win.send(hwnd,0x112,0xF120,0) // SC_RESTORE
+        assert FrameProbe.zoomed(hwnd) == 0
+        assert FrameProbe.position(hwnd,0,143,119,904,560,0x14) != 0
+        assert FrameProbe.rect(hwnd,mut r) != 0
+        assert r.left == 143 && r.top == 119
+        assert r.right-r.left == 904 && r.bottom-r.top == 560
+        let _ = Win.send(hwnd,0x112,0xF030,0) // SC_MAXIMIZE
+        assert FrameProbe.zoomed(hwnd) != 0
+        let _ = Win.send(hwnd,0x112,0xF120,0) // SC_RESTORE
+        assert FrameProbe.zoomed(hwnd) == 0
+        let _ = Win.send(hwnd,0x112,0xF060,0) // SC_CLOSE
+        assert Win.alive(hwnd) == 0
+    }
+}

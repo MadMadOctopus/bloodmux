@@ -1,0 +1,103 @@
+namespace bloodmux
+
+// Automatic copies never share a filename with save-session or the quick save.
+pub struct Recovery {
+    path: str = ""
+    offer: str = ""
+    fresh_profile: Profile = default_shell()
+    fresh_dir: str = ""
+    seen: u64 = 0
+    due: u64 = 0
+    periodic: u64 = 0
+}
+
+priv fn recovery_path(name: str, create: bool) -> str needs { std.sys.Fs, std.sys.Env } {
+    let dir = data_folder("sessions")
+    if dir.is_empty() { return "" }
+    if create { std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return "" } }
+    std.path.join_in(std.path.host_flavor(),dir,"auto-$name.json")
+}
+
+priv fn usable_layout(text: str) -> bool {
+    if text.is_empty() || text.len() > SNAPSHOT_LIMIT { return false }
+    let saved = std.json.decode<SavedSession>(text) ?? return false
+    valid_snapshot(saved)
+}
+
+priv fn best_layout(path: str, previous: bool) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    if !previous && usable_layout(read_snapshot(path)) { return path.clone() }
+    let backup = "$path.previous"
+    if usable_layout(read_snapshot(backup)) { backup } else { "" }
+}
+
+@derive(Copy, Eq)
+priv enum RecoveryPrompt { Never, AfterInterruption, Always }
+
+// The session pipe is already held when these run. Old releases saved on
+// every exit, so a layout with no running marker is a normal manual restore.
+priv fn recovery_offer(path: str, prompt: RecoveryPrompt) -> str needs { std.sys.Fs } {
+    if path.is_empty() || prompt == .Never { return "" }
+    if prompt == .AfterInterruption && read_snapshot("$path.running") != "running" { return "" }
+    read_snapshot(best_layout(path,false))
+}
+
+priv fn mark_running(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return true }
+    (try std.sys.Fs.write_atomic("$path.running","running")).is_ok()
+}
+
+priv fn mark_closed(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return true }
+    (try std.sys.Fs.remove("$path.running")).is_ok()
+}
+
+// Rotate only a known good primary. Both writes replace files atomically.
+priv fn save_automatic(path: str, data: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || !usable_layout(data) { return false }
+    let old = read_snapshot(path)
+    if old == data { return true }
+    if usable_layout(old) {
+        std.sys.Fs.write_atomic("$path.previous",old) catch { std.sys.IoError { .. } => return false }
+    }
+    std.sys.Fs.write_atomic(path,data) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn App.autosave(mut a: App, now: u64, closing: bool) needs { std.sys.Fs } {
+    if a.recovery.path.is_empty() || !a.recovery.offer.is_empty() { return }
+    if a.log.seq != a.recovery.seen {
+        a.recovery.seen = a.log.seq
+        a.recovery.due = now+750000000
+    }
+    if a.recovery.periodic == 0 { a.recovery.periodic = now+30000000000 }
+    if !closing && now < a.recovery.periodic && (a.recovery.due == 0 || now < a.recovery.due) { return }
+    a.recovery.periodic = now+30000000000
+    a.recovery.due = 0
+    if !save_automatic(a.recovery.path,snapshot_session(a)) {
+        a.status = "Automatic save failed. Previous recovery files kept."
+        a.dirty = true
+    }
+}
+
+pub fn App.recovery_choice(mut a: App, restore: bool) needs { pty.PtySys, std.os.Libc } {
+    if restore {
+        let data = a.recovery.offer.clone()
+        let error = restore_session(mut a,data)
+        if !error.is_empty() { a.status = error; a.dirty = true; return }
+    } else {
+        let profile = a.recovery.fresh_profile
+        let fresh = Session.open_at(1,profile,a.recovery.fresh_dir) catch {
+            std.sys.IoError { kind,.. } => { a.status = launch_error(profile,kind,a.recovery.fresh_dir); a.dirty = true; return }
+        }
+        a.windows[0].panes.push(move fresh)
+        let old = a.windows[0].panes.remove(0) ?? return
+        old.stop()
+        a.reset_input()
+        a.reflow()
+    }
+    a.recovery.offer.clear()
+    a.recovery.seen = 0
+    a.status = if restore { "Recovered layout with fresh shells" } else { "Started fresh" }
+    a.dirty = true
+}

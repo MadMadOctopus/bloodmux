@@ -1,0 +1,83 @@
+namespace bloodmux
+
+priv const VERSION: str = "0.6.0"
+
+priv fn help() -> str {
+    "Linux $HELP".replace("PROFILES","bash|sh|zsh|fish").replace("ALIAS_EXAMPLE","alias tmux=bloodmux")
+}
+
+priv fn session_environment(name: str, exe: str) needs { Pipe, std.sys.Env } {
+    let dir = std.path.parent_in(.Posix,exe) ?? ""
+    let path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    if !dir.is_empty() { put_env("PATH","$dir:$path") }
+    put_env("BLOODMUX_EXE",exe)
+    put_env("BLOODMUX_SESSION",name)
+}
+
+// Bash and sh often omit OSC 7. Track the actual shell directory for splits,
+// file completion and snapshots without changing the user's prompt.
+priv fn track_directories(mut a: App) needs { Pipe } {
+    for w in mut a.windows {
+        for pane in mut w.panes {
+            if pane.job || pane.children.is_empty() { continue }
+            let pid = pane.children[0].process_id().raw()
+            let path = read_link("/proc/$pid/cwd")
+            if !path.is_empty() && path != pane.start_dir && directory_ok(pane.profile,path) {
+                pane.start_dir = move path
+            }
+        }
+    }
+}
+
+priv fn run_platform(name: str, title: str, hidden: bool, startup: Startup, move first: Session, mut server: Server) -> u8 needs { Win, std.Unsafe, Direct, Clipboard, Pipe, std.sys.Fs, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if Win.init(0x20) != 0 {
+        first.stop()
+        return report("SDL could not initialize video. Check the display or use SDL_VIDEODRIVER=dummy for a CLI-only host.")
+    }
+    defer { Win.quit() }
+    let hwnd = Win.create("$name  ·  Bloodmux\x00",0x2fff0000,0x2fff0000,1180,720,if hidden { 0x28 } else { 0x24 })
+    if hwnd == 0 { first.stop(); return report("SDL could not open a window") }
+    Win.minimum(hwnd,480,300)
+    Win.text_input()
+    let a = app_start(name,title,hwnd,make_fonts(),move first)
+    let err = a.initialize_host(hidden,startup)
+    if !err.is_empty() { a.shutdown(); return report(err) }
+    a.renderer = "cairo"
+    let dc = Canvas { fonts:a.fonts }
+    let ev = Vec.filled<u32>(16,0)
+    let consumed = false
+    let code: u8 = 0
+    let next_dir: u64 = 0
+    while !a.quit {
+        let now = std.perf.now_ns()
+        if now >= next_dir { track_directories(mut a); next_dir = now+200000000 }
+        for _ in 0..128 {
+            if Win.poll(mut ev) == 0 { break }
+            a.linux_event(ev,mut consumed)
+            if !a.queued.is_empty() { a.perform_queued() }
+            if a.quit { break }
+        }
+        if a.quit { break }
+        let w: i32 = 0
+        let h: i32 = 0
+        Win.size(hwnd,mut w,mut h)
+        a.update_size(w,h)
+        service_host(mut a,mut server)
+        let flags = Win.flags(hwnd)
+        let visible = !a.hidden && (flags&64)==0 && w > 0 && h > 0
+        if has_field(a.mode) { a.tick_caret(visible && (flags&512)!=0,std.perf.now_ns(),500) }
+        if visible && a.dirty && !a.quit {
+            a.dirty = false
+            if !dc.size(w,h) { code = report("Could not allocate the frame"); break }
+            render(mut a,mut dc)
+            if !dc.present(hwnd) { code = report("Could not present the frame"); break }
+        }
+        sleep_ms(10)
+    }
+    a.autosave(std.perf.now_ns(),true)
+    server.disconnect()
+    dc.release()
+    a.shutdown()
+    if code == 0 && !mark_closed(startup.auto) { std.sys.Stdio.eprintln("Could not clear session recovery marker") }
+    code
+}

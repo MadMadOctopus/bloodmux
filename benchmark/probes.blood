@@ -1,0 +1,124 @@
+namespace muxbench
+
+priv const WARMUPS: u64 = 10
+priv const COUNT: u64 = 100
+priv const PERIOD_NS: u64 = 100000000
+
+@derive(std.Json)
+pub struct Adapter {
+    name: str
+    launch: Vec<str>
+    split: Vec<str>
+    send: Vec<str>
+    stop: Vec<str>
+}
+
+@derive(std.Json)
+pub struct Trial {
+    adapter: Adapter
+    session: str
+    cli: str
+    scratch: str
+}
+
+priv fn command(exe: str, template: Vec<str>, session: str, pane: str, text: str) -> std.sys.Command {
+    let cmd = std.sys.command(exe)
+    for s in template {
+        cmd.args.push(s.replace("{session}",session).replace("{pane}",pane).replace("{text}",text))
+    }
+    cmd.timeout_ns = 5000000000
+    cmd
+}
+
+priv fn invoke(cmd: std.sys.Command) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let out = std.sys.Process.run_status(cmd) ?? return false
+    if out.status != (.Code { code:0 }) || out.timed_out {
+        std.sys.Stdio.eprintln("CLI failed (${out.status}) ${out.stderr}")
+        return false
+    }
+    true
+}
+
+priv fn inject(t: Trial, pane: str, role: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    // PowerShell's call operator handles paths containing spaces.
+    let line = "& $$env:MUXBENCH_EXE $role"
+    invoke(command(t.cli,t.adapter.send,t.session,pane,line))
+}
+
+priv fn token(i: u64) -> str {
+    // 32 printable ASCII bytes for every message, plus a separate Enter.
+    let n = 1000+i
+    "MUXBENCH-0123456789-ABCDEFG-$n"
+}
+
+priv fn sleep_until(deadline: u64) needs { Native } {
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline { return }
+        Native.sleep(std.num.max(1,(deadline-now)/1000000).to_u32())
+    }
+}
+
+// Runs IN pane 0. The measurement includes spawning a new CLI for each send.
+// Do not move command construction or the receiver handshake into the interval.
+priv fn transmit(t: Trial, g: Vec<u64>) -> bool needs { Native, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let times: Vec<u64> = []
+    let epoch: u64 = 0
+    for i in 0..WARMUPS+COUNT {
+        let cmd = command(t.cli,t.adapter.send,t.session,"1",token(i))
+        if i == WARMUPS {
+            if Native.signal(g[WARM]) == 0 || Native.wait(g[GO],10000) != 0 { return false }
+            epoch = std.perf.now_ns()
+        }
+        if i >= WARMUPS { sleep_until(epoch+(i-WARMUPS)*PERIOD_NS) }
+        let start = std.perf.now_ns()
+        if !invoke(cmd) || Native.wait(g[ACK],4000) != 0 { return false }
+        times.push(start)
+    }
+    sleep_until(epoch+COUNT*PERIOD_NS)
+    std.sys.write_text("${t.scratch}.tx",std.json.encode(times)) catch { std.sys.IoError { .. } => return false }
+    Native.signal(g[SENT]) != 0
+}
+
+// Runs IN pane 1. ReadConsoleW blocks until Enter. Time the return before
+// UTF-16 conversion, validation, acknowledgement, or disk writes.
+priv fn receive(t: Trial, g: Vec<u64>) -> bool needs { Native, std.sys.Fs } {
+    let input = Native.input(-10)
+    let times: Vec<u64> = []
+    let buf = Vec.filled<u16>(128,0)
+    if Native.signal(g[LISTENING]) == 0 { return false }
+    for i in 0..WARMUPS+COUNT {
+        let got: u32 = 0
+        let ok = Native.read(input,mut buf,128,mut got,0)
+        let finish = std.perf.now_ns()
+        if ok == 0 || got > 128 || got == 0 { return false }
+        let line = std.sys.utf16_slice_to_utf8(buf.view_of()[0..got.to_u64()]) ?? return false
+        let expected = token(i)
+        if line != "$expected\r\n" && line != "$expected\r" && line != "$expected\n" { return false }
+        times.push(finish)
+        if Native.signal(g[ACK]) == 0 { return false }
+    }
+    std.sys.write_text("${t.scratch}.rx",std.json.encode(times)) catch { std.sys.IoError { .. } => return false }
+    Native.signal(g[RECEIVED]) != 0
+}
+
+priv fn probe(role: str) -> bool needs { Native, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let raw = std.sys.Env.var("MUXBENCH_TRIAL") ?? return false
+    let t = std.json.decode<Trial>(raw) ?? return false
+    let g = gates(t.session)
+    if g.is_empty() { return false }
+    defer { close_gates(g) }
+    match role {
+        "ready" => Native.signal(g[READY]) != 0
+        "receive" => receive(t,g)
+        "send" => transmit(t,g)
+        _ => false
+    }
+}
+
+test "fixed-size payloads and literal arguments" {
+    assert token(0).len() == 32 && token(109).len() == 32
+    assert token(10) != token(11)
+    let cmd = command("app.exe",["{session}:0.{pane}","{text}","Enter"],"name","1","one two")
+    assert cmd.args == ["name:0.1","one two","Enter"]
+}

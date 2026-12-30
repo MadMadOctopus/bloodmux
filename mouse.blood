@@ -1,0 +1,375 @@
+namespace bloodmux
+
+// Shared geometry for painting, clicks and cross-workspace drops.
+priv fn sidebar_width(a: App) -> i32 {
+    if a.compact || a.w < 760 { 52 } else { 178 }
+}
+
+priv fn workspace_rows(a: App) -> Vec<(u64,Rect)> {
+    let rows: Vec<(u64,Rect)> = []
+    let room = std.num.max(0,a.h-FOOT-82-36-(if a.h >= 370 { 130 } else { 48 }))
+    let count = std.num.min(a.windows.len(),(room/39).to_u64())
+    if count == 0 { return rows }
+    let first = std.num.min(a.windows.len()-count,(a.active+1).saturating_sub(count))
+    for i in 0..count {
+        rows.push((first+i,Rect { x:7,y:82+i.to_i32()*39,w:sidebar_width(a)-14,h:35 }))
+    }
+    rows
+}
+
+priv fn workspace_at(a: App, x: i32, y: i32) -> Option<u64> {
+    if x >= sidebar_width(a) || y < 82 { return .None }
+    for (j,r) in workspace_rows(a) { if r.has(x,y) { return .Some(j) } }
+    .None
+}
+
+priv fn side_actions(a: App) -> Vec<(Action,Rect,str)> {
+    let width = sidebar_width(a)-14
+    let compact = width < 100
+    let items: Vec<(Action,Rect,str)> = []
+    let end = a.h-FOOT
+    items.push((if a.w < 760 { .WorkspaceMenu(.Windows) } else { .Sidebar },Rect { x:7,y:7,w:width,h:36 },""))
+    if end >= 84 {
+        items.push((.WorkspaceMenu(.Windows),Rect { x:7,y:51,w:width,h:27 },if compact { "▾" } else { "Workspaces" }))
+    }
+    let next = 82+workspace_rows(a).len().to_i32()*39
+    if next+34 <= end-44 {
+        items.push((.WorkspaceMenu(.NewWorkspace),Rect { x:7,y:next,w:width,h:34 },if compact { "+" } else { "+  Workspace" }))
+    }
+    if a.h >= 370 {
+        items.push((.Choose(.Auto),Rect { x:7,y:end-122,w:width,h:34 },if compact { "◫" } else { "Split pane" }))
+        items.push((.WorkspaceMenu(.Jobs),Rect { x:7,y:end-83,w:width,h:34 },"Jobs"))
+    }
+    if end >= 122 {
+        items.push((.WorkspaceMenu(.Menu),Rect { x:7,y:end-44,w:width,h:34 },if compact { "≡" } else { "Menu" }))
+    }
+    items
+}
+
+priv fn side_button(a: App, action: Action) -> Rect {
+    for (key,r,_) in side_actions(a) { if action == key { return r } }
+    Rect {}
+}
+
+priv fn at_cell(s: Session, r: Rect, f: Fonts, x: i32, y: i32) -> vt.AbsPoint {
+    let col = std.num.clamp((x-r.x-PAD)/f.cw,0,s.term.cols().to_i32()-1)
+    let row = std.num.clamp((y-r.y-PAD)/f.ch,0,s.term.rows().to_i32()-1)
+    vt.AbsPoint.new(s.term.scrollback_len()-s.term.viewport_offset()+row.to_u64(),col.to_u64())
+}
+
+pub fn App.right_click(mut a: App, x: i32, y: i32, shift: bool) needs { Clipboard, pty.PtySys } {
+    if a.mode == .Scratch { a.scratch_copy(); return }
+    if a.mode != .Normal || !(a.drag is .None) { return }
+    if workspace_at(a,x,y) is .Some(j) { a.activate(j) }
+    let id = a.windows[a.active].layout.hit(x,y)
+    if id != 0 && header_at(a,x,y) {
+        let target = tile_tab_at(a.windows[a.active].layout,id,x,y) ?? id
+        a.focus(target)
+        a.menu(.Menu)
+        return
+    }
+    if id != 0 {
+        if id != a.windows[a.active].layout.focus { a.focus(id) }
+        if !shift && a.windows[a.active].panes[a.current()].term.selection().is_some() {
+            a.copy_selection()
+            a.dirty = true
+            return
+        }
+    }
+    a.menu(.Menu)
+}
+
+pub fn App.down(mut a: App, x: i32, y: i32) needs { Win, Clipboard, pty.PtySys, std.os.Libc } {
+    a.dirty = true
+    a.status = ""
+    if a.mode == .Scratch {
+        let r = scratch_box(a)
+        if !r.has(x,y) || scratch_hide(r).has(x,y) { a.reset_input(); return }
+        let body = r.body(false)
+        if !body.has(x,y) { return }
+        if pointer_key(17) {
+            if x >= body.x+PAD && y >= body.y+PAD {
+                let row = ((y-body.y-PAD)/a.fonts.ch).to_u64()
+                let col = ((x-body.x-PAD)/a.fonts.cw).to_u64()
+                let token = terminal_link(a.scratch[0].term,row,col)
+                let base = pane_path(a.scratch[0],a.launch_dir)
+                a.open_reference(token,base,a.windows[a.active].layout.focus)
+            }
+            return
+        }
+        a.mx = x
+        a.my = y
+        a.scratch[0].term.clear_selection()
+        a.drag = .Select(at_cell(a.scratch[0],r.body(false),a.fonts,x,y))
+        capture_pointer(a.hwnd)
+        return
+    }
+    if a.mode != .Normal {
+        let r = modal_box(a)
+        if (a.mode == .Recover || a.mode == .ScratchPaste) && !r.has(x,y) { return }
+        if !r.has(x,y) { a.menu(.Normal); a.draft.clear(); return }
+        if has_field(a.mode) && field_box(a).has(x,y) {
+            let at = field_hit(a,x,false)
+            a.position_field(at,pointer_key(16))
+            a.mx = x
+            a.my = y
+            a.drag = .Field
+            capture_pointer(a.hwnd)
+        } else if dialog_hit(a,x,y) is .Some(button) {
+            a.mx = x
+            a.my = y
+            a.drag = .Button(button)
+            capture_pointer(a.hwnd)
+        } else if a.mode == .Find && find_grip(r).has(x,y) {
+            a.drag = .Search { dx:x-r.x,dy:y-r.y }
+            capture_pointer(a.hwnd)
+        } else if is_picker(a.mode) && y >= r.y+50 && y < r.y+r.h-(if a.mode == .Jobs { 146 } else { 20 }) {
+            let k = first_row(a)+((y-r.y-50)/34).to_u64()
+            a.choose(k)
+        }
+        return
+    }
+    if x < sidebar_width(a) {
+        if workspace_at(a,x,y) is .Some(j) { a.activate(j); return }
+        for (action,r,_) in side_actions(a) { if r.has(x,y) { a.action(action); return } }
+        return
+    }
+    if a.windows[a.active].layout.divider(x,y) is .Some(i) {
+        a.drag = .Divider(i)
+    } else {
+        let id = a.windows[a.active].layout.hit(x,y)
+        if id == 0 { return }
+        let alt = pointer_key(18)
+        let l = a.windows[a.active].layout
+        if add_tab_box(l,id).has(x,y) {
+            a.focus(id)
+            a.action(.Choose(.Tab))
+            return
+        }
+        if !alt && tile_tab_at(l,id,x,y) is .Some(tab) {
+            let close = close_tab_box(l,id).has(x,y)
+            a.focus(tab)
+            if close { a.menu(.Close) }
+            if tab != id || close || !a.windows[a.active].layout.is_float(id) { return }
+        }
+        a.focus(id)
+        if a.windows[a.active].layout.float_drag(x,y,alt) is .Some(d) {
+            a.drag = .Float(d)
+        } else if alt && !a.windows[a.active].layout.zoom {
+            a.drag = .Move { id }
+        } else {
+            if y < a.windows[a.active].layout.content(id).y { return }
+            let i = a.current()
+            if pointer_key(17) {
+                let body = a.windows[a.active].layout.content(id)
+                let row = (y-body.y-PAD)/a.fonts.ch
+                let col = (x-body.x-PAD)/a.fonts.cw
+                if x >= body.x+PAD && y >= body.y+PAD { a.follow_link(i,row.to_u64(),col.to_u64()) }
+                return
+            }
+            a.windows[a.active].panes[i].term.clear_selection()
+            a.mx = x
+            a.my = y
+            a.drag = .Select(at_cell(a.windows[a.active].panes[i],a.windows[a.active].layout.content(id),a.fonts,x,y))
+        }
+    }
+    capture_pointer(a.hwnd)
+}
+
+pub fn App.motion(mut a: App, x: i32, y: i32) needs { Win, pty.PtySys } {
+    if a.mode == .Scratch {
+        let r = scratch_box(a)
+        let hide = scratch_hide(r)
+        if hide.has(x,y) != hide.has(a.mx,a.my) { a.dirty = true }
+        a.mx = x
+        a.my = y
+        if a.drag is .Select(anchor) {
+            let focus = at_cell(a.scratch[0],r.body(false),a.fonts,x,y)
+            a.scratch[0].term.set_selection(vt.Selection { anchor,focus,kind:.Char })
+            a.dirty = true
+        }
+        pointer_cursor(if hide.has(x,y) { 32649 } else if r.body(false).has(x,y) { 32513 } else { 32512 })
+        return
+    }
+    if a.drag is .Field {
+        if has_field(a.mode) && x != a.mx {
+            let at = field_hit(a,x,false)
+            a.position_field(at,true)
+        }
+        a.mx = x
+        a.my = y
+        pointer_cursor(32513)
+        return
+    }
+    if a.mode == .Find && a.drag is .Search { dx,dy } {
+        a.mx = x
+        a.my = y
+        a.find_position = .Some(Rect { x:x-dx,y:y-dy })
+        a.dirty = true
+        pointer_cursor(32646)
+        return
+    }
+    if a.mode != .Normal && a.mode != .Prefix {
+        let hover = dialog_hit(a,x,y)
+        if hover != dialog_hit(a,a.mx,a.my) { a.dirty = true }
+        let move_bar = a.mode == .Find && find_grip(find_box(a)).has(x,y)
+        if move_bar != (a.mode == .Find && find_grip(find_box(a)).has(a.mx,a.my)) { a.dirty = true }
+        let edit = has_field(a.mode) && field_box(a).has(x,y)
+        pointer_cursor(if hover.is_some() { 32649 } else if move_bar { 32646 } else if edit { 32513 } else { 32512 })
+    }
+    if (x != a.mx || y != a.my) && (x < sidebar_width(a) || a.mx < sidebar_width(a)
+        || header_at(a,x,y) || header_at(a,a.mx,a.my)) { a.dirty = true }
+    a.mx = x
+    a.my = y
+    if is_picker(a.mode) {
+        let r = modal_box(a)
+        if r.has(x,y) && y >= r.y+50 && y < r.y+r.h-(if a.mode == .Jobs { 146 } else { 20 }) {
+            a.picker_start = first_row(a)
+            let k = a.picker_start+((y-r.y-50)/34).to_u64()
+            if k < menu_items(a).len() && k != a.choice { a.choice = k; a.dirty = true }
+        }
+    }
+    if a.mode != .Normal { return }
+    if a.prefs.follow && (a.drag is .None) && x >= sidebar_width(a) {
+        let hover = a.windows[a.active].layout.hit(x,y)
+        if hover != 0 && hover != a.windows[a.active].layout.focus { a.focus(hover) }
+    }
+    let mut_cursor: u64 = 32512
+    if (x < sidebar_width(a) || header_at(a,x,y)) && (a.drag is .None) { mut_cursor = 32649 }
+    else if a.drag is .Float(d) { mut_cursor = d.cursor() }
+    else if a.windows[a.active].layout.float_drag(x,y,false) is .Some(handle) { mut_cursor = handle.cursor() }
+    else if a.windows[a.active].layout.divider(x,y) is .Some(idx) {
+        mut_cursor = if a.windows[a.active].layout.tree[idx].across { 32644 } else { 32645 }
+    } else {
+        let id = a.windows[a.active].layout.hit(x,y)
+        if id != 0 { mut_cursor = if tile_tab_at(a.windows[a.active].layout,id,x,y).is_some() { 32649 } else { 32513 } }
+    }
+    pointer_cursor(mut_cursor)
+    match a.drag {
+        .None | .Button(_) | .Search { .. } | .Field => return
+        .Divider(j) => { a.windows[a.active].layout.drag(j,x,y); a.reflow() }
+        .Float(d) => {
+            let area = d.frame(a.windows[a.active].layout.bounds,x,y)
+            a.windows[a.active].layout.set_float(d.pane,area)
+            a.reflow()
+        }
+        .Select(anchor) => {
+            let i = a.current()
+            let focus = at_cell(a.windows[a.active].panes[i],a.windows[a.active].layout.content(a.windows[a.active].layout.focus),a.fonts,x,y)
+            a.windows[a.active].panes[i].term.set_selection(vt.Selection { anchor,focus,kind: .Char })
+        }
+        .Move { .. } => ()
+    }
+    a.dirty = true
+}
+
+priv fn drop_edge(r: Rect, x: i32, y: i32) -> DropEdge {
+    let dx = x-r.x
+    let dy = y-r.y
+    let across = std.num.min(dx,r.w-dx)*r.h < std.num.min(dy,r.h-dy)*r.w
+    DropEdge { across, before: if across { dx < r.w/2 } else { dy < r.h/2 } }
+}
+
+pub fn App.up(mut a: App, x: i32, y: i32) needs { Win, Clipboard, pty.PtySys, std.os.Libc } {
+    // A fast drag can finish before Windows posts the last mouse move.
+    if (a.drag is .Field) || (a.drag is .Select(_)) {
+        if x != a.mx || y != a.my { a.motion(x,y) }
+        a.drag = .None
+        release_pointer()
+        return
+    }
+    if a.drag is .Search {
+        if a.mode == .Find {
+            a.motion(x,y)
+            let dock = find_dock(a)
+            let r = find_box(a)
+            if (dock.x-r.x).abs() <= 8 && (dock.y-r.y).abs() <= 8 { a.find_position = .None }
+            else { a.find_position = .Some(r) }
+        }
+        a.drag = .None
+        release_pointer()
+        a.dirty = true
+        return
+    }
+    // Only commit a click released on the original button. Dragging off cancels it.
+    if a.drag is .Button(button) {
+        a.drag = .None
+        release_pointer()
+        a.dirty = true
+        a.mx = x
+        a.my = y
+        if dialog_hit(a,x,y) == .Some(button) { a.click_dialog(button) }
+        return
+    }
+    if a.drag is .Float(d) {
+        if d.horizontal == 0 && d.vertical == 0 && workspace_at(a,x,y).is_some() {
+            if workspace_at(a,x,y) is .Some(j) { a.move_current(j) }
+        } else {
+            let area = d.frame(a.windows[a.active].layout.bounds,x,y)
+            a.windows[a.active].layout.set_float(d.pane,area)
+            a.reflow()
+        }
+    }
+    if a.drag is .Move { id } {
+        if workspace_at(a,x,y) is .Some(j) { a.move_current(j) }
+        else {
+            let dest = a.windows[a.active].layout.hit(x,y)
+            if dest == 0 || dest == id { a.drag = .None; release_pointer(); return }
+            let r = a.windows[a.active].layout.area(dest)
+            if tab_zone(r).has(x,y) && !a.windows[a.active].layout.is_float(dest) {
+                let _ = a.windows[a.active].layout.group(id,dest)
+            } else if !a.windows[a.active].layout.is_float(dest) {
+                a.windows[a.active].layout.relocate(id,dest,drop_edge(r,x,y))
+            }
+            a.reflow()
+        }
+    }
+    a.drag = .None
+    release_pointer()
+    a.dirty = true
+}
+
+pub fn App.double_click(mut a: App, x: i32, y: i32) needs { Win, Clipboard, pty.PtySys, std.os.Libc } {
+    if has_field(a.mode) && field_box(a).has(x,y) { a.select_field_word(x) }
+    else if a.mode == .Find && find_grip(find_box(a)).has(x,y) {
+        a.find_position = .None
+        a.dirty = true
+    }
+    else if a.mode == .Normal && workspace_at(a,x,y) == .Some(a.active) { a.menu(.Rename) }
+    else if a.mode == .Normal && tile_tab_at(a.windows[a.active].layout,a.windows[a.active].layout.focus,x,y).is_some() { a.menu(.Title) }
+    else { a.down(x,y) }
+}
+
+pub fn App.scroll_wheel(mut a: App, delta: i32) needs { pty.PtySys } {
+    if a.mode == .Scratch { a.scratch[0].term.scroll(.Delta(if delta > 0 { 4 } else { -4 })); a.dirty = true; return }
+    if is_picker(a.mode) {
+        let n = menu_items(a).len()
+        let rows = visible_rows(a)
+        if n > rows {
+            let top = first_row(a)
+            let next = if delta > 0 { top.saturating_sub(3) } else { std.num.min(n-rows,top+3) }
+            a.choice = next+std.num.min(rows-1,a.choice.saturating_sub(top))
+            a.picker_start = next
+        } else {
+            if delta < 0 && a.choice+1 < n { a.choice += 1 }
+            if delta > 0 && a.choice > 0 { a.choice -= 1 }
+        }
+        a.dirty = true
+        return
+    }
+    if a.mode != .Normal { return }
+    if a.mx < sidebar_width(a) && a.my >= 51 {
+        a.activate(a.step(delta > 0))
+        return
+    }
+    if header_at(a,a.mx,a.my) {
+        let id = a.windows[a.active].layout.hit(a.mx,a.my)
+        if a.windows[a.active].layout.grouped(id) {
+            a.focus(a.windows[a.active].layout.tab_step(id,delta > 0))
+        }
+        return
+    }
+    let i = a.current()
+    a.windows[a.active].panes[i].term.scroll(.Delta(if delta > 0 { 4 } else { -4 }))
+    a.dirty = true
+}

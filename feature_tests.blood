@@ -1,0 +1,206 @@
+namespace bloodmux
+
+test "tabs share a tile and keyboard actions, pointer hits and custom bindings use stable IDs" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys, Clipboard.Live } {
+        let s = Session.open(1,.Empty)?
+        let a = input_app(move s)
+        a.open(.Empty,true)
+        assert a.handle_key(37,vt.KeyMods { alt:true })
+        assert a.current() == 0
+        let width = a.windows[0].layout.area(1).w
+        assert a.handle_key(39,vt.KeyMods { alt:true,shift:true })
+        assert a.windows[0].layout.area(1).w > width
+        assert run_cli(mut a,["bind-key","-n","M-l","select-pane","-R"]) == "+"
+        assert a.handle_key(76,vt.KeyMods { alt:true })
+        a.perform_queued()
+        assert a.current() == 1
+        assert run_cli(mut a,["new-tab","empty"]) == "+"
+        let tabs = tile_tabs(a.windows[0].layout,3)
+        assert tabs.len() == 2 && a.current() == 2
+        let r = tabs[0].1
+        click_at(mut a,r.x+10,r.y+5)
+        assert a.current() == 1
+        assert a.handle_key(34,vt.KeyMods { alt:true })
+        assert a.current() == 2
+        assert a.handle_key(84,vt.KeyMods { alt:true,shift:true })
+        assert !a.windows[0].layout.grouped(3)
+        assert a.handle_key(83,vt.KeyMods { ctrl:true,shift:true }) && a.save_requested
+        a.shutdown()
+    }
+}
+
+test "find cycles through the viewport and history with keyboard and clickable controls" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys, Clipboard.Live } {
+        let s = Session.open(1,.Empty)?
+        let a = input_app(move s)
+        a.windows[0].panes[0].term.feed_str("Old NEEDLE\r\n")
+        for i in 0..70 { a.windows[0].panes[0].term.feed_str("line $i\r\n") }
+        a.windows[0].panes[0].term.feed_str("last needle")
+        assert run_cli(mut a,["find","needle"]) == "+"
+        assert a.mode == .Find && a.find_count == 2
+        assert a.windows[0].panes[0].term.selected_text() == "needle"
+        let buttons = dialog_buttons(a.mode,modal_box(a))
+        click_at(mut a,buttons[0].1.x+8,buttons[0].1.y+8)
+        assert a.windows[0].panes[0].term.selected_text() == "NEEDLE"
+        assert a.windows[0].panes[0].term.viewport_offset() > 0
+        assert a.handle_key(13,vt.KeyMods {})
+        assert a.windows[0].panes[0].term.selected_text() == "needle"
+        click_at(mut a,buttons[2].1.x+8,buttons[2].1.y+8)
+        assert a.mode == .Normal
+        a.shutdown()
+    }
+}
+
+test "agent activity is explicit, appears in jobs, triggers one hook and clears" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys } {
+        let s = Session.open(1,.Empty)?
+        let a = input_app(move s)
+        a.observe()
+        assert run_cli(mut a,["set-hook","-g","agent-waiting","display-message","Review #{hook_pane}"]) == "+"
+        assert run_cli(mut a,["set","-pt","%0","@agent-state","waiting"]) == "+"
+        a.dispatch_hooks()
+        assert a.status == "Review %0"
+        assert run_cli(mut a,["list-jobs","-F","#{pane_id} #{agent_state}"]) == "+%0 waiting\n"
+        assert run_cli(mut a,["show-options","-pv","@agent-state"]) == "+waiting\n"
+        assert run_cli(mut a,["list-jobs","-J"]).contains("\"agent_state\":\"waiting\"")
+        assert run_cli(mut a,["set","-p","@agent-state","invalid"]).starts_with("!")
+        assert job_menu(a).len() == 1 && job_badge(a.windows[0]) != 0
+        let seq = a.log.seq
+        a.dispatch_hooks()
+        assert a.log.seq == seq
+        assert run_cli(mut a,["set","-pu","@agent-state"]) == "+"
+        a.dispatch_hooks()
+        assert a.log.records[a.log.records.len()-1].name == "agent-off"
+        assert job_menu(a).is_empty() && job_badge(a.windows[0]) == 0
+        a.shutdown()
+    }
+}
+
+test "command palette submits a quoted preview path, background command, or separate restore name" {
+    provide { std.sys.Host, Win, Clipboard.Live, std.os.Libc, pty.PtySys } {
+        let s = Session.open(1,.Empty)?
+        let a = input_app(move s)
+        a.menu(.Menu)
+        a.typed(109)
+        a.typed(97)
+        a.typed(114)
+        assert menu_items(a).len() == 1
+        assert a.handle_key(13,vt.KeyMods {}) && a.mode == .PreviewFile
+        a.edit_draft("\"C:\\Demo Files\\Guide.md\"")
+        let r = modal_box(a)
+        click_at(mut a,r.x+45,r.y+126)
+        assert a.queued == ["markdown","-h","--","C:\\Demo Files\\Guide.md"]
+        a.menu(.JobCommand)
+        a.edit_draft("echo hello world")
+        assert a.handle_key(13,vt.KeyMods {})
+        assert a.queued == ["run-shell","-b","--","echo hello world"]
+        assert a.handle_key(79,vt.KeyMods { ctrl:true,shift:true }) && a.mode == .Restore
+        a.edit_draft("test")
+        assert a.handle_key(13,vt.KeyMods {}) && a.mode == .Restore
+        assert a.restore_copy.is_empty()
+        a.select_field()
+        a.edit_draft("new-copy")
+        assert a.handle_key(13,vt.KeyMods {}) && a.mode == .Normal && a.restore_copy == "new-copy"
+        a.shutdown()
+    }
+}
+
+test "feature previews draw tab headers, a live job picker and the search overlay" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Win, Direct, FrameTest, std.os.Libc, pty.PtySys } {
+            assert TAB_BAR > PAD && dialog_buttons(.Find,Rect { w:600,h:65 }).len() == 3
+            if std.sys.Env.var("BLOODMUX_PREVIEW") == .Some("1") {
+                let s = Session.open(1,.Empty)?
+                let a = app_start("demo","Editor",0,make_fonts(0),move s)
+                a.w = 1080
+                a.h = 550
+                a.reflow()
+                a.open(.Empty,true)
+                assert run_cli(mut a,["new-tab","-t","%0","empty"]) == "+"
+                assert run_cli(mut a,["new-window","-dEn","Tests"]) == "+"
+                assert run_cli(mut a,["set","-pt","%3","@agent-state","waiting"]) == "+"
+                a.windows[1].panes[0].title = "Review"
+                a.windows[1].panes[0].term.feed_str("Check complete.\r\nReady for review.")
+                a.windows[0].panes[0].title = "Console"
+                a.windows[0].panes[1].title = "README.md"
+                a.windows[0].panes[2].title = "Build log"
+                for i in 1..9 { a.windows[0].panes[2].term.feed_str(" [OK]   Step $i   build complete\r\n") }
+                a.windows[0].panes[2].term.feed_str(" All checks passed.")
+                update_preview(mut a.windows[0].panes[1],"# Project notes\n\n## Useful shortcuts\n\n- **Alt+T** opens a tab.\n- **Alt+J** shows background activity.\n- **Ctrl+Shift+F** searches history.\n\n`bloodmux list-panes -J`\n",true)
+                assert (try snapshot_test(mut a,".tools/features.bmp")).is_ok()
+                a.launch_dir = "C:\\Projects\\Bloodmux"
+                a.menu(.PreviewFile)
+                a.edit_draft("README.md")
+                a.files.matches = ["Read me.txt","README.md","README.txt"]
+                a.files.index = 1
+                a.tick_caret(true,1,500)
+                assert (try snapshot_test(mut a,".tools/file-input.bmp")).is_ok()
+                a.menu(.Jobs)
+                assert (try snapshot_test(mut a,".tools/feature-jobs.bmp")).is_ok()
+                assert run_cli(mut a,["find","-t","%2","build"]) == "+"
+                assert (try snapshot_test(mut a,".tools/feature-find.bmp")).is_ok()
+                a.menu(.Title)
+                a.position_field(5,false)
+                a.position_field(9,true)
+                a.tick_caret(true,1,500)
+                assert (try snapshot_test(mut a,".tools/caret-select.bmp")).is_ok()
+                a.tick_caret(true,500000001,500)
+                assert (try snapshot_test(mut a,".tools/caret-off.bmp")).is_ok()
+                a.menu(.NewWorkspace)
+                assert (try snapshot_test(mut a,".tools/caret-empty.bmp")).is_ok()
+                a.menu(.Normal)
+                a.menu(.Recover)
+                assert (try snapshot_test(mut a,".tools/phase-recover.bmp")).is_ok()
+                assert a.toggle_scratch(.Empty) == "+"
+                a.scratch[0].term.feed_str("PS C:\\Projects> echo ready\r\nready\r\nPS C:\\Projects> ")
+                assert (try snapshot_test(mut a,".tools/phase-scratch.bmp")).is_ok()
+                a.menu(.Normal)
+                a.w = 660
+                a.reflow()
+                assert (try snapshot_test(mut a,".tools/compact-tabs.bmp")).is_ok()
+                a.w = 1080
+                a.reflow()
+                assert run_cli(mut a,["float-pane","-t","%2"]) == "+"
+                assert run_cli(mut a,["new-tab","-t","%2","empty"]) == "+"
+                assert (try snapshot_test(mut a,".tools/floating-tabs.bmp")).is_ok()
+                assert run_cli(mut a,["float-pane"]) == "+"
+                for _ in 0..5 { assert run_cli(mut a,["new-tab","empty"]) == "+" }
+                assert (try snapshot_test(mut a,".tools/many-tabs.bmp")).is_ok()
+                a.shutdown()
+            }
+        }
+    }
+}
+
+test "scrolling the command list and moving the mouse keeps rows in place" {
+    provide { std.sys.Host, Win, Clipboard.Live, std.os.Libc, pty.PtySys } {
+        let s = Session.open(1,.Empty)?
+        let a = input_app(move s)
+        a.h = 455
+        a.menu(.Menu)
+        let r = modal_box(a)
+        a.event(Message { code:0x20A,wp:65416<<16 })
+        assert first_row(a) == 3
+        a.motion(r.x+60,r.y+65)
+        assert a.choice == 3 && first_row(a) == 3
+        assert a.handle_key(35,vt.KeyMods {})
+        assert a.choice+1 == menu_items(a).len()
+        a.motion(r.x+60,r.y+65)
+        assert first_row(a)+visible_rows(a) == menu_items(a).len()
+        a.shutdown()
+    }
+}
+
+test "version queries target the running host and match the Windows package version" {
+    provide { std.sys.Host, Win, std.os.Libc, pty.PtySys } {
+        let manifest = std.sys.Fs.read_text("package.blood")?
+        assert manifest.contains("version: \"$VERSION\"")
+        let c = parse_cmd(["version","-t","dev"],"main")
+        assert c.bad.is_empty() && c.session == "dev"
+        assert !parse_cmd(["version","extra"],"main").bad.is_empty()
+        let a = input_app(Session.open(1,.Empty)?)
+        assert run_cli(mut a,["version"]) == "+Bloodmux $VERSION\n"
+        assert run_cli(mut a,["display-message","-p","#{version}"]) == "+$VERSION\n"
+        a.shutdown()
+    }
+}

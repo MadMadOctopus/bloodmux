@@ -1,0 +1,90 @@
+namespace bloodmux
+
+priv fn job_badge(w: Workspace) -> u32 {
+    let color: u32 = 0
+    for p in w.panes {
+        if !p.job && p.agent_state.is_empty() { continue }
+        let state = p.state()
+        if state == "failed" { return 0xff938c }
+        if state == "waiting" { color = 0x83caff }
+        else if state == "running" && color != 0x83caff { color = 0xffca76 }
+        else if color == 0 { color = GREEN }
+    }
+    color
+}
+
+priv fn job_menu(a: App) -> Vec<(str,str,Action)> {
+    let items: Vec<(str,str,Action)> = []
+    let query = if a.mode == .Jobs { std.text.ascii_lower_str(a.draft) } else { "" }
+    for w in a.windows {
+        for p in w.panes {
+            if !p.job && p.agent_state.is_empty() { continue }
+            let extra = if p.done && p.exit_code >= 0 { " (${p.exit_code})" } else { "" }
+            let title = if p.job { "${w.name}    ·    %${p.id-1}" } else { "${w.name}  /  ${p.caption()}    ·    %${p.id-1}" }
+            if !query.is_empty() && !std.text.ascii_lower_str("$title ${p.state()}").contains(query) { continue }
+            items.push((title,"${p.state()}$extra",.Reveal(p.id)))
+        }
+    }
+    items
+}
+
+priv fn paint_job_preview(mut dc: Canvas, a: App, r: Rect) needs { Win, std.Unsafe, Direct } {
+    let items = job_menu(a)
+    if a.choice >= items.len() || r.h < 190 { return }
+    let .Reveal(id) = items[a.choice].2 else { return }
+    let .Some((j,i)) = a.locate(id) else { return }
+    let p = a.windows[j].panes[i]
+    let box = Rect { x:r.x+12,y:r.y+r.h-131,w:r.w-24,h:119 }
+    card(dc,box,BG,10)
+    clip_to(dc,box.inset(6))
+    let f = dc.fonts
+    let end = p.term.rows()
+    while end > 0 && p.term.row_text(end-1).trim().is_empty() { end -= 1 }
+    let start = end.saturating_sub(5)
+    if end == 0 { label(mut dc,f.label,box.x+10,box.y+8,DIM,"Waiting for output…") }
+    for row in start..end {
+        label(mut dc,f.regular,box.x+10,box.y+7+(row-start).to_i32()*21,TEXT,p.term.row_text(row))
+    }
+    pop_clip(dc)
+}
+
+pub fn App.start_job(mut a: App, c: Command) -> str needs { pty.PtySys } {
+    if !c.flags.contains("b") || c.words.len() != 1 || c.words[0].trim().is_empty() {
+        return "!use run-shell -b [-n name] [-c directory] 'command'"
+    }
+    let number = a.free_slot()
+    let name = c.title.clone()
+    if name.is_empty() {
+        let n = a.next_window
+        name = "Job $n"
+        while a.named(name).is_some() { n += 1; name = "Job $n" }
+    }
+    let err = a.rename_error(a.windows.len(),name)
+    if !err.is_empty() { return "!$err" }
+    let id = a.next_id
+    let p = Session.run_job(id,c.words[0],c.cwd) catch {
+        std.sys.IoError { kind,.. } => return "!cannot run job ($kind)"
+    }
+    p.title = name.clone()
+    let j = a.add_window(number,name,move p,true)
+    a.status = "Started $name    ·    Alt+J to inspect"
+    if c.flags.contains("P") && !c.format.is_empty() { return "+${a.expand(j,0,c.format)}\n" }
+    if c.flags.contains("P") { return "+${a.name}:${a.windows[j].number}.0\n" }
+    "+"
+}
+
+pub fn App.list_jobs(a: App, fmt: str) -> str {
+    let out = "+"
+    for j in 0..a.windows.len() {
+        let w = a.windows[j]
+        for i in 0..w.panes.len() {
+            let p = w.panes[i]
+            if !p.job && p.agent_state.is_empty() { continue }
+            if fmt.is_empty() {
+                let code = if p.done && p.exit_code >= 0 { " (${p.exit_code})" } else { "" }
+                out.push("${a.name}:${w.number}.$i  %${p.id-1}  ${p.caption()}  ${p.state()}$code\n")
+            } else { out.push(a.expand(j,i,fmt)); out.push("\n") }
+        }
+    }
+    out
+}

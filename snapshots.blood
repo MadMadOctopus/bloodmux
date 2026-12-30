@@ -1,0 +1,51 @@
+namespace bloodmux
+
+priv fn snapshot_path(name: str, explicit: str, create: bool) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !explicit.is_empty() { return explicit.clone() }
+    let dir = data_folder("sessions")
+    if dir.is_empty() { return "" }
+    if create { std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return "" } }
+    std.path.join_in(std.path.host_flavor(),dir,"layout-$name.json")
+}
+
+priv fn write_snapshot(name: str, file: str, data: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if data.is_empty() { return "!session exceeds snapshot limits" }
+    let path = snapshot_path(name,file,true)
+    if path.is_empty() { return "!choose a writable snapshot path" }
+    std.sys.Fs.write_atomic(path,data) catch {
+        std.sys.IoError { kind,.. } => return "!cannot save $path ($kind)"
+    }
+    "+$path\n"
+}
+
+priv fn save_from_client(c: Command) -> u8 needs { std.sys.Env, std.sys.Fs, Pipe, std.sys.Stdio } {
+    if c.words.len() > 1 { return report("use save-session [-t session] [file]") }
+    let reply = request(c.session,["save-session"])
+    if !reply.starts_with("+") { return report(reply) }
+    if c.flags.contains("p") { return report("$reply\n") }
+    report(write_snapshot(c.session,c.words.get_cloned(0) ?? "",reply[1..reply.len()]))
+}
+
+priv fn read_snapshot(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let info = std.sys.Fs.stat(path) ?? return ""
+    if info.len > SNAPSHOT_LIMIT { return "" }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,SNAPSHOT_LIMIT) ?? return ""
+    let text = bytes.to_str() ?? return ""
+    if text.starts_with("\u{feff}") { return text[3..text.len()].clone() }
+    text
+}
+
+priv fn data_folder(kind: str) -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        let base = std.sys.Env.var("LOCALAPPDATA") ?? return ""
+        return std.path.join_in(.Windows,base,"Bloodmux\\$kind")
+    }
+    let base = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if !base.starts_with("/") {
+        let home = std.sys.Env.var("HOME") ?? return ""
+        if !home.starts_with("/") { return "" }
+        base = "$home/.local/state"
+    }
+    "$base/bloodmux/$kind"
+}

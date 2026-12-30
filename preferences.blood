@@ -1,0 +1,266 @@
+namespace bloodmux
+
+pub struct Binding {
+    name: str
+    code: u64
+    words: Vec<str>
+}
+
+pub struct Preferences {
+    step_size: u64 = 3
+    show_hints: bool = true
+    follow: bool = false
+    accent: u32 = GREEN
+    rules: Vec<Binding> = []
+}
+
+// Only split arguments. Configuration never invokes a shell.
+priv fn setting_words(line: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let quote: u8 = 0
+    let token = ""
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == 34 || c == 39 {
+            if quote == 0 { quote = c; i += 1; continue }
+            if quote == c { quote = 0; i += 1; continue }
+        }
+        if quote == 0 && (c == 9 || c == 32) {
+            if !token.is_empty() { out.push(token.clone()); token.clear() }
+            i += 1
+            continue
+        }
+        let end = i+1
+        while end < line.len() && !line.is_char_boundary(end) { end += 1 }
+        token.push(line[i..end])
+        i = end
+    }
+    if quote != 0 { return .None }
+    if !token.is_empty() { out.push(token) }
+    .Some(out)
+}
+
+priv fn key_code(name: str, direct: bool) -> Option<u64> {
+    let parts = std.text.ascii_lower_str(name).split("-")
+    if parts.is_empty() { return .None }
+    let flags: u64 = if direct { 0 } else { 4096 }
+    for i in 0..parts.len()-1 {
+        match parts[i] {
+            "c" | "ctrl" => flags = flags | 256
+            "m" | "alt" => flags = flags | 512
+            "s" | "shift" => flags = flags | 1024
+            _ => return .None
+        }
+    }
+    let key = parts[parts.len()-1]
+    let vk: u64 = match key {
+        "left" => 37
+        "up" => 38
+        "right" => 39
+        "down" => 40
+        "enter" => 13
+        "space" => 32
+        "tab" => 9
+        "pgup" => 33
+        "pgdn" => 34
+        _ => {
+            if key.len() == 1 && key.byte(0) >= 97 && key.byte(0) <= 122 { key.byte(0).to_u64()-32 }
+            else if key.len() == 1 && key.byte(0) >= 48 && key.byte(0) <= 57 { key.byte(0).to_u64() }
+            else if key.starts_with("f") {
+                let n = std.num.parse_u64(key[1..key.len()]) ?? return .None
+                if n < 1 || n > 12 { return .None }
+                111+n
+            } else { return .None }
+        }
+    }
+    .Some(flags | vk)
+}
+
+priv fn accent_color(text: str) -> Option<u32> {
+    if text.len() != 7 || !text.starts_with("#") { return .None }
+    let lower = std.text.ascii_lower_str(text)
+    let color: u32 = 0
+    for i in 1..7 {
+        let b = lower.byte(i).to_u32()
+        if b >= 48 && b <= 57 { color = color*16+b-48 }
+        else if b >= 97 && b <= 102 { color = color*16+b-87 }
+        else { return .None }
+    }
+    .Some(color)
+}
+
+priv fn allowed_action(verb: str, hook: bool) -> bool {
+    match command_name(verb) {
+        "display-message" | "select-pane" | "select-window" | "next-window" | "previous-window" | "last-window" => true
+        "resize-pane" | "swap-pane" | "new-window" | "split-window" | "new-tab" | "float-pane"
+        | "select-tab" | "ungroup-pane" | "group-pane" | "find" | "show-menu" | "show-jobs" | "save-session" => !hook
+        _ => false
+    }
+}
+
+priv fn configure(mut p: Preferences, c: Command) -> str {
+    if !c.bad.is_empty() { return c.bad.clone() }
+    let key = c.words.get_cloned(0) ?? return "expected a key, setting or event"
+    if c.verb == "set-option" {
+        if c.words.len() != 2 { return "expected one value" }
+        let value = c.words[1]
+        match key {
+            "@resize-step" => {
+                let n = std.num.parse_u64(value) ?? return "invalid step"
+                if n == 0 || n > 100 { return "expected 1 to 100" }
+                p.step_size = n
+            }
+            "@accent" => p.accent = accent_color(value) ?? return "expected #RRGGBB"
+            "@show-hints" | "focus-follows-mouse" => {
+                if value != "on" && value != "off" { return "expected on or off" }
+                if key == "@show-hints" { p.show_hints = value == "on" }
+                else { p.follow = value == "on" }
+            }
+            _ => return "unknown option $key"
+        }
+        return ""
+    }
+    let hook = c.verb == "set-hook"
+    if !hook && c.verb != "bind-key" && c.verb != "unbind-key" { return "unsupported configuration command" }
+    let code: u64 = if hook { 0 } else { key_code(key,c.flags.contains("n")) ?? return "unknown shortcut $key" }
+    let remove = c.verb == "unbind-key" || (hook && c.flags.contains("u"))
+    let words: Vec<str> = []
+    if !remove {
+        if c.words.len() < 2 { return "missing action" }
+        words = c.words.slice(1,c.words.len())
+        if words.len() == 1 && words[0].contains(" ") { words = setting_words(words[0]) ?? return "invalid action" }
+        if words.is_empty() || !allowed_action(words[0],hook) { return "unsupported action" }
+        let cmd = parse_cmd(words,"main")
+        if !cmd.bad.is_empty() || (cmd.verb == "display-message" && cmd.flags.contains("I")) { return "invalid action" }
+    }
+    for i in 0..p.rules.len() {
+        if p.rules[i].code == code && (!hook || p.rules[i].name == key) {
+            let _ = p.rules.remove(i) ?? return "cannot update binding"
+            break
+        }
+    }
+    if !remove {
+        if p.rules.len() >= 128 { return "too many rules" }
+        p.rules.push(Binding { name:key,code,words })
+    }
+    ""
+}
+
+priv fn apply_settings(mut prefs: Preferences, text: str) -> str {
+    let next = Preferences {}
+    let n: u64 = 0
+    for raw in text.lines() {
+        n += 1
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let .Some(args) = setting_words(line) else { return "unclosed quote on line $n" }
+        let err = configure(mut next,parse_cmd(args,"main"))
+        if !err.is_empty() { return "line $n · $err" }
+    }
+    prefs = next
+    ""
+}
+
+pub fn App.load_settings(mut a: App, path: str) -> str needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? return "!cannot read $path"
+    if info.len > 65536 { return "!configuration exceeds 64 KiB" }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,65536) ?? return "!expected a regular configuration file"
+    let source = bytes.to_str() ?? return "!expected a UTF-8 configuration file"
+    if source.contains("\x00") { return "!invalid configuration file" }
+    if source.starts_with("\u{feff}") { source = source[3..source.len()].clone() }
+    let err = apply_settings(mut a.prefs,source)
+    if !err.is_empty() { return "!$err" }
+    a.config_file = path.clone()
+    a.config_stamp = info.modified.ns
+    a.dirty = true
+    "+"
+}
+
+pub fn App.poll_settings(mut a: App) needs { std.sys.Fs } {
+    if a.config_file.is_empty() { return }
+    let now = std.perf.now_ns()
+    if now < a.config_poll { return }
+    a.config_poll = now+1000000000
+    let path = a.config_file.clone()
+    let info = std.sys.Fs.stat(path) ?? return
+    if info.modified.ns == a.config_stamp { return }
+    a.config_stamp = info.modified.ns
+    let result = a.load_settings(path)
+    a.status = if result == "+" { "Configuration reloaded" } else { result[1..result.len()].clone() }
+    a.dirty = true
+}
+
+pub fn App.binding(mut a: App, vk: u64, mods: vt.KeyMods) -> bool {
+    if a.prefs.rules.is_empty() || vk > 255 { return false }
+    let code = vk
+    if a.mode == .Prefix { code += 4096 }
+    if mods.ctrl { code += 256 }
+    if mods.alt { code += 512 }
+    if mods.shift { code += 1024 }
+    for b in a.prefs.rules {
+        if b.code == code {
+            a.queued = b.words.clone()
+            a.menu(.Normal)
+            return true
+        }
+    }
+    false
+}
+
+priv fn bindings_text(prefs: Preferences, hook: bool) -> str {
+    let text = "+"
+    for b in prefs.rules {
+        if (b.code == 0) != hook { continue }
+        let flag = if hook { "set-hook " } else if b.code < 4096 { "bind-key -n " } else { "bind-key " }
+        text.push(flag)
+        text.push(b.name)
+        text.push(" ")
+        text.push(std.text.join(b.words," "))
+        text.push("\n")
+    }
+    text
+}
+
+test "configuration replaces bindings atomically" {
+    let p = Preferences {}
+    assert apply_settings(mut p,"set -g @resize-step 6\nset -g @accent '#9366ff'\nbind -n M-h select-pane -L\nbind f find").is_empty()
+    assert p.step_size == 6 && p.accent == 0x9366ff && p.rules.len() == 2
+    assert p.rules[0].code == 512+72 && p.rules[1].code == 4096+70
+    assert !apply_settings(mut p,"set -g @resize-step 10\nbind f run-shell BAD").is_empty()
+    assert p.step_size == 6 && p.rules.len() == 2
+    assert apply_settings(mut p,"set-hook -g job-exited 'display-message done'").is_empty()
+    assert p.rules.len() == 1 && p.rules[0].words[1] == "done"
+}
+
+pub fn App.perform_queued(mut a: App) needs { Win, std.sys.Process, std.sys.Env, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let words = std.mem.take(mut a.queued)
+    if words.is_empty() { return }
+    if words[0] == "complete-file" { a.complete_file(words.len() == 2); return }
+    if words[0] == "save-session" { a.save_requested = true; return }
+    let response = a.execute(std.json.encode(words))
+    if response == "+" && words[0] == "markdown" && (a.mode == .Scratch || a.mode == .PreviewFile) { a.reset_input() }
+    if response.starts_with("!") { a.status = response[1..response.len()].clone(); a.dirty = true }
+}
+
+pub fn App.dispatch_hooks(mut a: App) needs { Win, std.sys.Process, std.sys.Env, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let last = a.log.seq
+    a.observe()
+    if a.log.seq == last || a.prefs.rules.is_empty() { return }
+    let actions: Vec<Vec<str>> = []
+    for event in a.log.records {
+        if event.seq <= last { continue }
+        for rule in a.prefs.rules {
+            if rule.code != 0 || rule.name != event.name { continue }
+            let words: Vec<str> = []
+            for word in rule.words {
+                words.push(word.replace("#{hook}",event.name).replace("#{hook_pane}",event.pane_id)
+                    .replace("#{hook_window}",event.window_id).replace("#{hook_status}","${event.status}"))
+            }
+            actions.push(words)
+        }
+    }
+    // Record effects of hooks once, without recursively triggering hooks.
+    for command in actions { a.queued = command.clone(); a.perform_queued() }
+    if !actions.is_empty() { a.observe() }
+}

@@ -1,0 +1,7 @@
+#!/bin/sh
+# WSL interop needs a Windows executable. Keep stdin and each argument intact.
+if [ -n "$BLOODMUX_EXE" ]; then
+    exec "$BLOODMUX_EXE" "$@"
+fi
+launcher=$(readlink -f -- "$0") || exit 1
+exec "${launcher%/*}/../bloodmux.exe" "$@"

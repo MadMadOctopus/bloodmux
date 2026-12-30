@@ -1,0 +1,187 @@
+namespace bloodmux
+
+pub extern service Win {
+    fn init(flags: u32) -> i32 = "SDL_Init"
+    fn quit() = "SDL_Quit"
+    fn create(@ptr name: [u8], x: i32, y: i32, w: i32, h: i32, flags: u32) -> u64 = "SDL_CreateWindow"
+    fn minimum(hwnd: u64, w: i32, h: i32) = "SDL_SetWindowMinimumSize"
+    fn size(hwnd: u64, mut w: i32, mut h: i32) = "SDL_GetWindowSize"
+    fn flags(hwnd: u64) -> u32 = "SDL_GetWindowFlags"
+    fn show(hwnd: u64) = "SDL_ShowWindow"
+    fn raise_window(hwnd: u64) = "SDL_RaiseWindow"
+    fn hide(hwnd: u64) = "SDL_HideWindow"
+    fn destroy(hwnd: u64) = "SDL_DestroyWindow"
+    fn poll(@ptr mut event: [u32]) -> i32 = "SDL_PollEvent"
+    fn text_input() = "SDL_StartTextInput"
+    fn mods() -> i32 = "SDL_GetModState"
+    fn capture(on: i32) -> i32 = "SDL_CaptureMouse"
+    fn mouse_window() -> u64 = "SDL_GetMouseFocus"
+    fn cursor(id: i32) -> u64 = "SDL_CreateSystemCursor"
+    fn set_cursor(ptr: u64) = "SDL_SetCursor"
+    fn get_cursor() -> u64 = "SDL_GetCursor"
+    fn free_cursor(ptr: u64) = "SDL_FreeCursor"
+    fn data(hwnd: u64, @ptr key: [u8]) -> u64 = "SDL_GetWindowData"
+    fn set_data(hwnd: u64, @ptr key: [u8], val: u64) -> u64 = "SDL_SetWindowData"
+    fn open(@ptr url: [u8]) -> i32 = "SDL_OpenURL"
+    fn clipboard() -> u64 = "SDL_GetClipboardText"
+    fn copy(@ptr text: [u8]) -> i32 = "SDL_SetClipboardText"
+    fn len(ptr: u64) -> u64 = "strlen"
+    fn bytes(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    fn free(ptr: u64) = "SDL_free"
+    fn free_font(ptr: u64) = "pango_font_description_free"
+}
+
+pub layer Clipboard.Live: Clipboard needs { Win } {
+    fn read(hwnd: u64) -> str {
+        let ptr = Win.clipboard()
+        if ptr == 0 { return "" }
+        defer { Win.free(ptr) }
+        let n = Win.len(ptr)
+        if n == 0 || n > 16777216 { return "" }
+        let buf = Vec.filled<u8>(n,0)
+        let _ = Win.bytes(mut buf,ptr,n)
+        std.text.from_utf8_slice(buf) ?? ""
+    }
+    fn write(hwnd: u64, text: str) -> bool { Win.copy("$text\x00") == 0 }
+}
+
+priv fn browse_url(hwnd: u64, url: str) -> bool needs { Win } { Win.open("$url\x00") == 0 }
+priv fn show_host(hwnd: u64) needs { Win } { Win.show(hwnd); Win.raise_window(hwnd) }
+priv fn hide_host(hwnd: u64) needs { Win } { Win.hide(hwnd) }
+priv fn close_host(hwnd: u64, fonts: Fonts) needs { Win } {
+    for font in [fonts.regular,fonts.bold,fonts.label,fonts.heading] { if font != 0 { Win.free_font(font) } }
+    if hwnd != 0 {
+        for kind in 0..12 {
+            let cursor = Win.data(hwnd,"cursor-$kind\x00")
+            if cursor != 0 { Win.free_cursor(cursor) }
+        }
+        Win.destroy(hwnd)
+    }
+}
+
+priv fn pointer_key(vk: i32) -> bool needs { Win } {
+    (Win.mods() & (match vk { 16 => 3, 17 => 192, 18 => 768, _ => 0 })) != 0
+}
+
+priv fn capture_pointer(hwnd: u64) needs { Win } { let _ = Win.capture(1) }
+priv fn release_pointer() needs { Win } { let _ = Win.capture(0) }
+priv fn pointer_cursor(id: u64) needs { Win } {
+    let hwnd = Win.mouse_window()
+    if hwnd == 0 { return }
+    let kind: i32 = match id {
+        32513 => 1
+        32642 => 5
+        32643 => 6
+        32644 => 7
+        32645 => 8
+        32646 => 9
+        32649 => 11
+        _ => 0
+    }
+    let key = "cursor-$kind\x00"
+    let cursor = Win.data(hwnd,key)
+    if cursor == 0 {
+        cursor = Win.cursor(kind)
+        if cursor == 0 { return }
+        let _ = Win.set_data(hwnd,key,cursor)
+    }
+    if Win.get_cursor() != cursor { Win.set_cursor(cursor) }
+}
+
+// Map SDL scancodes to the shared shortcut table. Actual composed text comes
+// from SDL_TEXTINPUT, so it follows the active keyboard layout and IME.
+priv fn shortcut_code(scan: u32) -> u64 {
+    if scan >= 4 && scan <= 29 { return scan.to_u64()+61 }
+    if scan >= 30 && scan <= 38 { return scan.to_u64()+19 }
+    if scan >= 58 && scan <= 69 { return scan.to_u64()+54 }
+    match scan {
+        39 => 48
+        40 | 88 => 13
+        41 => 27
+        42 => 8
+        43 => 9
+        44 => 32
+        45 => 189
+        46 => 187
+        47 => 219
+        48 => 221
+        49 => 220
+        51 => 186
+        52 => 222
+        53 => 192
+        54 => 188
+        55 => 190
+        56 => 191
+        73 => 45
+        74 => 36
+        75 => 33
+        76 => 46
+        77 => 35
+        78 => 34
+        79 => 39
+        80 => 37
+        81 => 40
+        82 => 38
+        _ => 0
+    }
+}
+
+priv fn signed_coord(x: u32) -> i32 {
+    if x <= 2147483647 { x.to_i32() } else { (x.to_i64()-4294967296).to_i32() }
+}
+
+priv fn App.linux_key(mut a: App, ev: Vec<u32>) -> bool needs { Win, Clipboard, pty.PtySys, std.os.Libc } {
+    let vk = shortcut_code(ev[4])
+    if vk == 0 { return false }
+    let flags = ev[6]
+    let mods = vt.KeyMods { shift:(flags&3)!=0,ctrl:(flags&192)!=0,alt:(flags&768)!=0 }
+    if (flags&0x4000)!=0 || (flags&512)!=0 && mods.ctrl { return false }
+    let msg = Message { wp:vk,lp:if (ev[3]&0xff00)!=0 { 0x40000000 } else { 0 } }
+    if a.key_down(msg,mods,false) { return true }
+    // SDL does not produce text events for terminal control characters.
+    if mods.ctrl && !mods.alt && (a.mode == .Normal || a.mode == .Scratch) {
+        if vk >= 65 && vk <= 90 { a.typed((vk-64).to_u16()); return true }
+        if vk >= 219 && vk <= 221 { a.typed((vk-192).to_u16()); return true }
+    }
+    false
+}
+
+priv fn App.linux_text(mut a: App, ev: Vec<u32>) needs { pty.PtySys, std.os.Libc } {
+    let data: Vec<u8> = []
+    for i in 0..32 {
+        let b = ((ev[3+i/4] >> ((i%4)*8).to_u32()) & 255).to_u8()
+        if b == 0 { break }
+        data.push(b)
+    }
+    let text = std.text.from_utf8_slice(data) ?? return
+    for unit in std.utf16.utf8_to_utf16(text) { a.typed(unit) }
+}
+
+// SDL_Event is a 56-byte union on Linux x86-64. Keyboard, text, mouse and
+// window records all begin with a type, timestamp and window ID.
+pub fn App.linux_event(mut a: App, ev: Vec<u32>, mut consumed: bool) needs { Win, Clipboard, pty.PtySys, std.os.Libc } {
+    let x = signed_coord(ev[5])
+    let y = signed_coord(ev[6])
+    match ev[0] {
+        0x100 => a.quit = true
+        0x200 => {
+            let code = ev[3]&255
+            if code == 14 { a.quit = true }
+            if code == 13 { a.drag = .None; release_pointer(); consumed = false }
+            a.dirty = true
+        }
+        0x300 => consumed = a.linux_key(ev)
+        0x301 => consumed = false
+        0x303 => { if !consumed { a.linux_text(ev) }; consumed = false }
+        0x400 => a.motion(x,y)
+        0x401 => {
+            let button = ev[4]&255
+            if button == 1 {
+                if ((ev[4]>>16)&255) == 2 { a.double_click(x,y) } else { a.down(x,y) }
+            } else if button == 3 { a.right_click(x,y,pointer_key(16)) }
+        }
+        0x402 => { if (ev[4]&255) == 1 { a.up(x,y) } }
+        0x403 => { if x != 0 { a.scroll_wheel(if (x > 0) != (y == 1) { 120 } else { -120 }) } }
+        _ => ()
+    }
+}

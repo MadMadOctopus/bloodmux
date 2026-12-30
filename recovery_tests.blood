@@ -1,0 +1,197 @@
+namespace bloodmux
+
+test "snapshot round trip restores stable IDs, split ratios, grouped tabs and float order" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys } {
+        let a = input_app(Session.open(1,.Empty)?)
+        a.open(.Empty,true)
+        a.open(.Empty,false)
+        a.open(.Empty,true)
+        a.windows[0].layout.tree[0].ratio = 371
+        assert a.windows[0].layout.group(2,1)
+        a.windows[0].layout.select(3)
+        a.windows[0].layout.toggle_float()
+        a.windows[0].layout.select(4)
+        a.windows[0].layout.toggle_float()
+        a.windows[0].panes[1].title = "tools · 東京"
+        a.windows[0].panes[0].term.feed_str("private terminal transcript")
+        a.buffer = "private paste buffer"
+        a.reflow()
+        assert a.create_workspace(4,"Build",.Empty,false) == .Some(1)
+        a.open(.Empty,false)
+        a.close_pane()
+        a.windows[1].layout.zoom = true
+        let text = snapshot_session(a)
+        assert !text.is_empty() && !text.contains("private")
+        assert !restore_session(mut a,text).is_empty()
+        assert a.windows.len() == 2
+        a.shutdown()
+
+        let b = input_app(Session.open(1,.Empty)?)
+        assert restore_session(mut b,text).is_empty()
+        assert b.windows.len() == 2 && b.active == 1 && b.windows[1].number == 4
+        assert b.windows[1].name == "Build" && b.windows[1].layout.zoom
+        assert b.windows[0].panes[1].title == "tools · 東京"
+        assert b.windows[0].layout.tree[0].ratio == 371
+        assert b.windows[0].layout.tabs[0].selected == 2
+        assert b.windows[0].layout.floats[0].pane == 3
+        assert b.windows[0].layout.floats[1].pane == 4
+        assert b.windows[0].layout.focus == 4 && b.next_id == 7
+        assert snapshot_session(b) == text
+        b.open(.Empty,true)
+        assert b.windows[1].layout.focus == 7
+        b.shutdown()
+    }
+}
+
+test "recovery rejects cycles, duplicate IDs, bad overlays, program injection and partial files" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys } {
+        let a = input_app(Session.open(1,.Empty)?)
+        let empty = snapshot_session(a)
+        assert !restore_session(mut a,"{").is_empty()
+        assert !restore_session(mut a,empty.replace("\"version\":1","\"version\":0")).is_empty()
+        assert snapshot_session(a) == empty
+        a.open(.Empty,true)
+        let text = snapshot_session(a)
+        a.shutdown()
+        let saved = std.json.decode<SavedSession>(text)?
+        assert valid_snapshot(saved)
+        saved.windows[0].tree[0].a = 0
+        assert !valid_snapshot(saved)
+        saved.windows[0].tree[0].a = 1
+        saved.windows[0].tree[0].b = 1
+        assert !valid_snapshot(saved)
+        saved.windows[0].tree[0].b = 2
+        saved.windows[0].tree.push(SavedNode { live:true,pane:9,a:0,b:0,ratio:500,across:false })
+        assert !valid_snapshot(saved)
+        saved.windows[0].tree[3].live = false
+        assert valid_snapshot(saved)
+        saved.windows[0].panes[1].id = 1
+        assert !valid_snapshot(saved)
+        saved.windows[0].panes[1].id = 2
+        saved.windows[0].panes[1].profile = "cmd /c echo wrong"
+        assert !valid_snapshot(saved)
+        saved.windows[0].panes[1].profile = "powershell"
+        saved.windows[0].panes[1].cwd = "\\\\remote\\share"
+        assert !valid_snapshot(saved)
+        saved.windows[0].panes[1].cwd = "C:\\Projects\\Sample App"
+        assert valid_snapshot(saved)
+        saved.windows[0].tabs.push(TabGroup { members:[1,2],selected:2 })
+        assert valid_snapshot(saved)
+        saved.windows[0].floats.push(FloatPane { pane:1,rect:Rect {} })
+        assert !valid_snapshot(saved)
+    }
+}
+
+test "recovery handles native and WSL directory reports without command interpolation" {
+    assert reported_dir(.PowerShell,"file:///C:/one%20two") == "C:\\one two"
+    assert reported_dir(.Wsl,"file://localhost/home/dev/one%20two") == "/home/dev/one two"
+    assert reported_dir(.Wsl,"/home/dev") == "/home/dev"
+    assert reported_dir(.Wsl,"file:///home/%0Ainvalid") == ""
+    assert reported_dir(.PowerShell,"file://host/share") == ""
+    assert reported_dir(.PowerShell,"https://example.test/files") == ""
+    assert !directory_ok(.Wsl,"--exec")
+    assert pane_dir(.Wsl,"")? == "~"
+    assert pane_dir(.PowerShell,"src")? == "src"
+    assert profile_key(.Cmd) == "cmd"
+    assert profile_key(.Pwsh) == "pwsh"
+}
+
+test "live background job preserves quoted text and captures nonzero exit before reopening a plain shell" {
+    provide { std.sys.Host, std.os.Libc, Win, Pipe, pty.PtySys } {
+        assert !directory_ok(.Cmd,"bad\r\npath")
+        if std.sys.Env.var("BLOODMUX_JOB_TEST") == .Some("1") {
+            let job = Session.run_job(1,"echo \"alpha & beta\" && exit /b 17","")?
+            let a = input_app(move job)
+            for _ in 0..500 {
+                let _ = a.windows[0].panes[0].poll()
+                if a.windows[0].panes[0].done { break }
+                Pipe.sleep(10)
+            }
+            let text = snapshot_session(a)
+            let ok = a.windows[0].panes[0].job && a.windows[0].panes[0].done && a.windows[0].panes[0].exit_code == 17
+            let output = a.windows[0].panes[0].term.format_plain(0)
+            a.shutdown()
+            assert ok && output.contains("alpha & beta")
+            assert text.contains("\"profile\":\"cmd\"") && !text.contains("alpha")
+            let b = input_app(Session.open(1,.Empty)?)
+            assert restore_session(mut b,text).is_empty()
+            assert !b.windows[0].panes[0].job && b.windows[0].panes[0].profile == .Cmd
+            b.shutdown()
+        }
+    }
+}
+
+test "automatic saves debounce changes, rotate only valid layouts and recover after an interrupted write" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys, Clipboard.Live } {
+        provide { std.sys.MemFs } {
+            let a = input_app(Session.open(1,.Empty)?)
+            a.recovery.path = "/auto"
+            a.observe()
+            a.autosave(1,false)
+            assert read_snapshot("/auto").is_empty()
+            a.autosave(800000001,false)
+            let first = read_snapshot("/auto")
+            assert usable_layout(first)
+            assert (try std.sys.write_text("/manual",first)).is_ok()
+            a.open(.Empty,true)
+            a.observe()
+            a.autosave(900000000,false)
+            a.autosave(1700000000,false)
+            assert read_snapshot("/auto.previous") == first
+            let second = read_snapshot("/auto")
+            assert second != first && usable_layout(second)
+            assert (try std.sys.write_text("/auto.tmp","{")).is_ok()
+            assert best_layout("/auto",false) == "/auto"
+            assert (try std.sys.write_text("/auto","{")).is_ok()
+            assert best_layout("/auto",false) == "/auto.previous"
+            a.autosave(33000000000,false)
+            assert read_snapshot("/auto") == second && read_snapshot("/auto.previous") == first
+            assert read_snapshot("/manual") == first
+            a.shutdown()
+            let b = input_app(Session.open(1,.Empty)?)
+            b.recovery.offer = second
+            b.menu(.Recover)
+            let confirm = dialog_buttons(b.mode,modal_box(b))[1].1
+            click_at(mut b,confirm.x+5,confirm.y+5)
+            assert b.mode == .Normal && b.windows[0].panes.len() == 2 && b.recovery.offer.is_empty()
+            b.shutdown()
+        }
+    }
+}
+
+test "normal starts only offer recovery after an interrupted session and explicit recovery stays available" {
+    provide { std.sys.Host, std.os.Libc, Win, pty.PtySys } {
+        provide { std.sys.MemFs } {
+            let a = input_app(Session.open(1,.Empty)?)
+            a.recovery.path = "/auto"
+            a.autosave(1,true)
+            let first = read_snapshot("/auto")
+            assert usable_layout(first)
+            // An existing pre-upgrade layout has no indication of a crash.
+            assert recovery_offer("/auto",.AfterInterruption).is_empty()
+            assert recovery_offer("/auto",.Always) == first
+            assert mark_running("/auto")
+            a.open(.Empty,true)
+            a.autosave(2,true)
+            let second = read_snapshot("/auto")
+            assert second != first && usable_layout(second)
+            assert mark_closed("/auto")
+            assert recovery_offer("/auto",.AfterInterruption).is_empty()
+            assert recovery_offer("/auto",.Always) == second
+            assert read_snapshot("/auto.previous") == first
+            // Simulate a host lost without reaching its clean shutdown handler.
+            assert mark_running("/auto")
+            assert recovery_offer("/auto",.AfterInterruption) == second
+            assert recovery_offer("/auto",.Never).is_empty()
+            assert recovery_offer("/other",.AfterInterruption).is_empty()
+            assert (try std.sys.write_text("/auto","{")).is_ok()
+            assert recovery_offer("/auto",.AfterInterruption) == first
+            assert mark_closed("/auto")
+            assert recovery_offer("/auto",.AfterInterruption).is_empty()
+            assert recovery_offer("/auto",.Always) == first
+            assert mark_running("") && recovery_offer("",.Always).is_empty()
+            assert mark_running("/empty") && recovery_offer("/empty",.AfterInterruption).is_empty()
+            a.shutdown()
+        }
+    }
+}
